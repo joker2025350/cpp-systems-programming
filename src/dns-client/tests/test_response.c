@@ -17,6 +17,11 @@
  * （README 第 8 节第 13 条，尚未搬回驱动）。它不影响下面的计数，
  * 但正是待办里要搬走的东西——这里不掩盖它。
  *
+ * 2026-11-29 更新：那两行已经不在了（打印搬回驱动），这份用例的输出因此只剩
+ * 断言本身。同一天加进来的还有 TTL 断言——`struct dns_item` 有了 `ttl` 字段，
+ * a-simple.bin 里那个 300 秒第一次能被钉住；large-ttl.bin 用的是 604800 秒，
+ * 专门用来区分"真的读了 4 字节"与"只读了低 2 字节"（后者会得到 14976）。
+ *
  * 编译：make test（链接 bin/libdnsclient.a，不重复编译模块源码）
  * 用法：./test_response [testdata 目录]   默认 testdata
  */
@@ -75,6 +80,20 @@ static void expect_str(const char *name, const char *got, const char *want) {
 	pass(name);
 }
 
+/* TTL 是 32 位无符号整数（RFC 1035 §4.1.3），用 unsigned long 打印，
+ * 免得 %u 在 uint32_t 不是 unsigned int 的平台上被判格式不匹配。 */
+static void expect_ttl(const char *name, uint32_t got, uint32_t want) {
+	g_checks++;
+	if (got != want) {
+		char buf[96];
+		(void)snprintf(buf, sizeof(buf), "得到 %lu 秒，期望 %lu 秒",
+		               (unsigned long)got, (unsigned long)want);
+		fail(name, buf);
+		return;
+	}
+	pass(name);
+}
+
 static void expect_null(const char *name, const struct dns_item *got) {
 	g_checks++;
 	if (got != NULL) {
@@ -104,13 +123,14 @@ static size_t load(const char *name, unsigned char *buf, size_t cap) {
 }
 
 /* 跑一份固定应答：先钉住文件字节数（字节数本身就是文档语义，见 README 的
- * 偏移表），再断言解析返回的条数、第一条的域名与地址。
+ * 偏移表），再断言解析返回的条数、第一条的域名、地址与 TTL。
  *
  * want_cnt 为 -1 表示"这份报文该被拒绝"：返回 -1，且 *domains 被置 NULL。
  * 传入前先把 *domains 指向一个栈上的假结构，这样"函数有没有真的把它清掉"
  * 才是被验证的事情——如果它没清，我们看到的会是这个假地址而不是 NULL。 */
 static void check_case(const char *file, size_t want_size, int want_cnt,
-                       const char *want_domain, const char *want_ip) {
+                       const char *want_domain, const char *want_ip,
+                       uint32_t want_ttl) {
 	unsigned char buf[512];
 	char label[160];
 	struct dns_item sentinel;
@@ -137,21 +157,20 @@ static void check_case(const char *file, size_t want_size, int want_cnt,
 			expect_str(label, items[0].domain, want_domain);
 			(void)snprintf(label, sizeof(label), "%s：第 1 条地址", file);
 			expect_str(label, items[0].ip, want_ip);
+			(void)snprintf(label, sizeof(label), "%s：第 1 条 TTL", file);
+			expect_ttl(label, items[0].ttl, want_ttl);
 		}
 	} else {
 		(void)snprintf(label, sizeof(label), "%s：*domains 为 NULL", file);
 		expect_null(label, items);
 	}
 
-	/* 库的契约：数组本身与每条的 domain / ip 都由调用方 free。
-	 * 只有解析成功且真的写出数组时才 free，避免 free 掉那个栈上的假结构。 */
+	/* 库的契约：数组与每条的 domain / ip 都交给 dns_items_free。
+	 * 只有解析成功且真的写出数组时才释放，避免 free 掉那个栈上的假结构——
+	 * 顺带也是对 dns_items_free 本身的检查（漏一项或重复释放，ASan/LSan
+	 * 在 make sanitize 里会报）。 */
 	if (rc > 0 && items != NULL && items != &sentinel) {
-		int i;
-		for (i = 0; i < rc; i++) {
-			free(items[i].domain);
-			free(items[i].ip);
-		}
-		free(items);
+		dns_items_free(items, rc);
 	}
 }
 
@@ -198,23 +217,31 @@ int main(int argc, char *argv[]) {
 	(void)printf("dns-client 应答解析离线用例（输入是 testdata/ 的固定字节）\n\n");
 
 	/* 正常应答：压缩指针形式的 NAME */
-	check_case("a-simple.bin", 48, 1, "www.0voice.com", "93.184.216.34");
+	check_case("a-simple.bin", 48, 1, "www.0voice.com", "93.184.216.34", 300);
 
 	/* CNAME 链 + A：第二条记录的 NAME 用指针指向第一条 RDATA 里的域名，
-	 * 这是 RFC 1035 §4.1.4 允许的"指向先前出现过的名字"。 */
-	check_case("cname-chain.bin", 74, 1, "example.com", "93.184.216.34");
+	 * 这是 RFC 1035 §4.1.4 允许的"指向先前出现过的名字"。
+	 * TTL 断言取的是 A 记录那条（60），而 CNAME 那条是 100——两个值不同，
+	 * 所以"TTL 是不是取了本条记录自己的"这件事才真的被验证到。 */
+	check_case("cname-chain.bin", 74, 1, "example.com", "93.184.216.34", 60);
 
 	/* NAME 完整写出（16 字节）而不是 2 字节指针：游标必须按实际消耗推进，
 	 * 旧实现无条件 ptr += 2，在这一份上会从 TTL 中间开始读。 */
-	check_case("uncompressed-name.bin", 62, 1, "www.0voice.com", "192.0.2.1");
+	check_case("uncompressed-name.bin", 62, 1, "www.0voice.com", "192.0.2.1", 10);
+
+	/* TTL = 604800（7 天）超过 16 位：只读低 2 字节会得到 14976，
+	 * 只读高 2 字节会得到 0——两个错值都与 604800 不同，这条因此能区分
+	 * "读了 4 字节" 与两种常见的半读法。地址用 TEST-NET-2（RFC 5737），
+	 * 免得任何真实主机无关却被当成真地址。 */
+	check_case("large-ttl.bin", 48, 1, "www.0voice.com", "198.51.100.7", 604800);
 
 	/* ANCOUNT=0（RCODE=3，NXDOMAIN）：0 条记录不是错误，*domains 为 NULL */
-	check_case("nxdomain.bin", 33, 0, NULL, NULL);
+	check_case("nxdomain.bin", 33, 0, NULL, NULL, 0);
 
 	/* 坏报文：三条都必须被拒，而不是读越界之后"碰巧"给出结果 */
-	check_case("truncated-question.bin", 40, -1, NULL, NULL);
-	check_case("truncated-rdata.bin", 46, -1, NULL, NULL);
-	check_case("bad-pointer.bin", 28, -1, NULL, NULL);
+	check_case("truncated-question.bin", 40, -1, NULL, NULL, 0);
+	check_case("truncated-rdata.bin", 46, -1, NULL, NULL, 0);
+	check_case("bad-pointer.bin", 28, -1, NULL, NULL, 0);
 
 	test_length_edges();
 

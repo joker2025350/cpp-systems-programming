@@ -9,8 +9,9 @@
  *
  * 2026-11-27 从单文件程序拆出。拆分只动了链接属性与文件位置：函数体逐行沿用
  * 2026-11-23 入库的那份（原始素材 D:\6. DNS协议与请求\code\dns.c）。
- * 2026-11-28 起按 README 第 9 节的顺序逐条修：当天只改了解析的接口与游标
- * （加 len 形参、全程核对边界、压缩指针要求回退），其余缺陷仍原样留在第 8 节。
+ * 2026-11-28 起按 README 待办的顺序逐条修：先是解析的接口与游标（加 len 形参、
+ * 全程核对边界、压缩指针要求回退），2026-11-29 是 TTL 的 4 字节读取、`type` 的
+ * `ntohs` 与"库不再写 stdout"。未修的条目仍原样留在 README 第 8 节。
  *
  * 为什么结构体是可见的、不做成不透明句柄：报文是按字段直接写内存的，
  * 调用方必须先有一块可写的 struct dns_header / struct dns_question。
@@ -29,6 +30,11 @@
 /* size_t：dns_parse_response 的长度形参用，也建议调用方拿 recvfrom 的返回值
  * 直接传进来——两者是同一个类型，不会在中间转换时丢掉"收到了多少"。 */
 #include <stddef.h>
+
+/* uint32_t：struct dns_item.ttl 用。TTL 在报文里就是 32 位无符号整数
+ * （RFC 1035 §4.1.3），用 uint32_t 而不是 unsigned int 是为了让"32 位"这件事
+ * 写在类型里，而不是靠"本平台的 unsigned int 恰好是 32 位"这个前提。 */
+#include <stdint.h>
 
 /* 报文头定长（RFC 1035 §4.1.1）：
  * ID(2) + Flags(2) + QDCOUNT(2) + ANCOUNT(2) + NSCOUNT(2) + ARCOUNT(2)。 */
@@ -67,10 +73,16 @@ struct dns_question {
 };
 
 /* 一条解析出来的 A 记录。domain 与 ip 都是 calloc 分配的 NUL 结尾字符串，
- * 调用方逐个 free。 */
+ * 数组本身由 dns_parse_response 一次性 calloc；三者都由调用方交给
+ * dns_items_free 释放（也可以各自 free，规则见该函数的注释）。
+ *
+ * ttl 是**这条记录自己的** TTL，单位秒，已经由解析函数从网络字节序转成主机序。
+ * 2026-11-29 之前它没有落脚点：只能在解析函数里 printf 出来，既断言不了，
+ * 也把库和 stdout 绑在一起（README 第 8 节第 1、13 条）。 */
 struct dns_item {
 	char *domain;
 	char *ip;
+	uint32_t ttl;
 };
 
 /* 把 header 填成一份 A 记录递归查询的报文头：ID 取 random()，
@@ -126,23 +138,40 @@ int dns_build_request(struct dns_header *header, struct dns_question *question,
  * 判空就能 free(NULL)。
  *
  * *domains 是一个 answers 长度的数组（按 ANCOUNT 分配，按实际 A 记录数使用），
- * 每条的 domain / ip 各自 calloc，数组本身 calloc——两者都要 free。
+ * 每条的 domain / ip 各自 calloc，数组本身 calloc——三者都归调用方，
+ * 用 dns_items_free(*domains, 返回值) 一次释放。
  *
- * 它仍然会把每条 A 记录的域名、地址、TTL 直接 printf 到 stdout：库函数写
- * stdout 是接口上的缺陷（第 13 条），已列进待办（把打印搬回驱动）。
- * TTL 仍按 2 字节读且用错了字节序转换函数，打印出来恒为 0（第 1、2 条）。
+ * 它只填结构体，不写 stdout。2026-11-29 之前这里会用 printf 打出域名、地址与
+ * TTL；库函数写 stdout 是接口缺陷（第 13 条），那两行现在在驱动里。
+ *
+ * TTL 按 RFC 1035 §4.1.3 的 4 字节字段读、`ntohl` 转成主机序，存在
+ * struct dns_item.ttl 里（第 1、2 条，2026-11-29 修）。
  */
 int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains);
 
+/* 释放 dns_parse_response 交出来的一整组记录：先 free 每条的 domain 与 ip，
+ * 再 free 数组本身。items 为 NULL 时什么都不做（count 也就不会被用到）。
+ *
+ * 存在的理由：释放规则写两遍就会有一遍写错。数组按 ANCOUNT 分配、只为
+ * 实际 A 记录数填充，调用方手里的数字是"条数"而不是"容量"，手工循环很容易
+ * 用错那个数字。count 必须正好是 dns_parse_response 的返回值。 */
+void dns_items_free(struct dns_item *items, int count);
+
 /* 向 DNS_SERVER_IP:DNS_SERVER_PORT 发一次 A 记录查询，收到应答后交给
- * dns_parse_response。
+ * dns_parse_response，并把解析结果交给调用方。
+ *
+ * items 与 count 是出参，两个都可以传 NULL（表示不关心那一项）：
+ *   - 解析出 n > 0 条 A 记录：*items 指向数组、*count = n，所有权归调用方，
+ *     用 dns_items_free(*items, *count) 释放；
+ *   - 解析失败或应答里没有 A 记录：*items = NULL、*count = 0。
+ * 进入函数时先无条件把两个出参清成上面那组初值，调用方不必预先初始化。
  *
  * 返回值是 recvfrom 的字节数（失败为 -1），不是解析出来的记录数——
- * 原始代码就是这个语义，拆分时没有改。解析结果在函数内部被丢弃
- * （只 free 了数组，没 free 每条的 domain / ip，第 8 节第 6 条）。
+ * 原始代码就是这个语义，拆分时没有改。
  *
  * 缺陷（第 7、10 条）：recvfrom 是阻塞调用且没有超时；服务器地址与端口是
- * 编译期常量，不能由调用方指定。 */
-int dns_client_commit(const char *domain);
+ * 编译期常量，不能由调用方指定。
+ */
+int dns_client_commit(const char *domain, struct dns_item **items, int *count);
 
 #endif /* DNSCLIENT_H */

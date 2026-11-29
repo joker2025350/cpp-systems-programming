@@ -6,11 +6,13 @@
 
 2026-11-23 以"入库态"进仓库（单文件、五个函数全 `static`），2026-11-27 拆成
 `include/dnsclient.h` + `libdnsclient.a` + 薄驱动。拆分只改链接属性与文件位置，
-函数体一行没动。2026-11-28 起按第 9 节的顺序逐条修缺陷，当天动的是解析侧。
+函数体一行没动。2026-11-28 起按第 9 节的顺序逐条修缺陷：11-28 动解析侧的边界，
+11-29 动 TTL 的字段宽度、`type` 的字节序转换与"库不写 stdout"。
 
-当前状态一句话：报文构造与应答解析各有一批离线断言钉住了字节（22 + 30 项），
-连接管理仍然只有"能查出结果"这一个证据；第 8 节列的 14 条里已修 2 条
-（第 4、5 条，2026-11-28），其余 12 条原样。
+当前状态一句话：报文构造与应答解析各有一批离线断言钉住了字节（22 + 38 项），
+解析结果（域名、地址、TTL）只填结构体、由驱动格式化；第 8 节列的 15 条里已修
+6 条（第 1、2、4、5、6、13 条），其余 9 条原样。连接管理仍只有"能查出结果"
+这一个证据。
 
 ## 目录结构
 
@@ -18,20 +20,21 @@
 src/dns-client/
 ├── Makefile              all / lib / cli / test / check / sanitize / bench / clean
 ├── README.md             本文件
-├── include/dnsclient.h   对外接口：3 个结构体、5 个函数、2 个常量
-├── src/dnsclient.c       实现（is_pointer / read_u16 / dns_name_read 仍是文件内 static）
-├── src/main.c            薄驱动，15 行：看参数、调库、返回
-├── testdata/             7 份固定应答字节，字节数本身就是文档语义
-│   ├── a-simple.bin          48  一条 A 记录，NAME 用压缩指针
-│   ├── cname-chain.bin       74  CNAME + A，第二条的 NAME 指向前一条的 RDATA
-│   ├── uncompressed-name.bin 62  一条 A 记录，NAME 完整写出而非指针
+├── include/dnsclient.h   对外接口：3 个结构体、6 个函数、2 个常量
+├── src/dnsclient.c       实现（is_pointer / read_u16 / read_u32 / dns_name_read 是文件内 static）
+├── src/main.c            薄驱动：看参数、调库、按记录打印、释放
+├── testdata/             8 份固定应答字节，字节数本身就是文档语义
+│   ├── a-simple.bin          48  一条 A 记录，NAME 用压缩指针，TTL 300
+│   ├── cname-chain.bin       74  CNAME（TTL 100）+ A（TTL 60），第二条的 NAME 指向前一条的 RDATA
+│   ├── large-ttl.bin         48  一条 A 记录，TTL 604800（超过 16 位）
+│   ├── uncompressed-name.bin 62  一条 A 记录，NAME 完整写出而非指针，TTL 10
 │   ├── nxdomain.bin          33  ANCOUNT=0、RCODE=3
 │   ├── truncated-question.bin 40  截在记录中间（TTL 都不完整）
 │   ├── truncated-rdata.bin   46  截在 RDATA 里，只剩 2 字节
 │   └── bad-pointer.bin       28  NAME 压缩指针指向自己
 └── tests/
     ├── test_message.c    22 项：报文构造的逐字节断言（链接 libdnsclient.a）
-    ├── test_response.c   30 项：解析固定应答、拒绝坏报文
+    ├── test_response.c   38 项：解析固定应答（含 TTL）、拒绝坏报文
     └── smoke.sh          3 项：命令行行为（缺参数、退出码、无输出）
 ```
 
@@ -48,8 +51,9 @@ src/dns-client/
 | `dns_create_header` | 填 12 字节报文头：ID 取 `random()`，Flags = `htons(0x0100)`（只置 RD），QDCOUNT = 1 | 0 / -1（参数为 NULL） |
 | `dns_create_question` | 把点分域名编码成 QNAME，填 qtype = 1(A)、qclass = 1(IN) | 0 / -1（NULL）/ -2（分配失败） |
 | `dns_build_request` | header → QNAME → QTYPE → QCLASS 顺序写入 `request` | **写入的字节数** / -1 |
-| `dns_parse_response` | 解析应答，把 A 记录收进 `struct dns_item` 数组 | 记录条数（可为 0）/ -1（参数、报文或分配失败） |
-| `dns_client_commit` | 建 socket、发请求、收应答、交给解析 | `recvfrom` 的字节数 / -1 |
+| `dns_parse_response` | 解析应答，把 A 记录（域名、地址、TTL）收进 `struct dns_item` 数组；不写 stdout | 记录条数（可为 0）/ -1（参数、报文或分配失败） |
+| `dns_items_free` | 释放一整组记录：每条的 `domain` / `ip` + 数组本身 | 无返回值；`items` 为 `NULL` 时空操作 |
+| `dns_client_commit` | 建 socket、发请求、收应答、交给解析，并把结果从两个出参交出来 | `recvfrom` 的字节数 / -1 |
 
 三个结构体（`dns_header` / `dns_question` / `dns_item`）在头文件里是可见的，
 没做不透明句柄：报文是**按字段直接写内存**的，调用方必须先有一块可写的
@@ -60,16 +64,25 @@ src/dns-client/
 
 - `dns_create_question` 分配的 `question->name` 由**调用方** `free`；
 - `dns_parse_response` 分配的数组本身、以及每条记录的 `domain` / `ip`，
-  都由调用方 `free`。而 `dns_client_commit` 只 `free` 了数组（第 8 节第 6 条）。
+  一并发给 `dns_items_free(items, 条数)`。释放规则只在这一处实现，调用方不必
+  自己写循环，也就不会把"条数"和"数组容量"弄混——数组是按 ANCOUNT 分配的，
+  只有前 `条数` 个元素被填过。
+
+`dns_client_commit` 不再自己持有解析结果：两个出参（`items`、`count`）把它交给
+调用方，两个都传 `NULL` 时由它就地释放。2026-11-29 之前它只 `free` 了数组，
+每条的 `domain` / `ip` 与 `question->name` 都泄漏，`socket` 也没 `close`
+（第 8 节第 6 条，已修）。
 
 `dns_parse_response` 的第二个形参是**实际收到的字节数**，直接把 `recvfrom` 的
 返回值传进去即可（两者类型都是能装下字节数的整型，这里统一用 `size_t`）。
 2026-11-28 之前它没有这个形参，只能按报文内部自称的长度推进指针——见第 8 节
 第 4 条（已修）。
 
-另外记一笔：`dns_parse_response` 会把每条 A 记录 `printf` 到 stdout。
-这段打印在拆分前就在 `main` 所在的同一个文件里，拆分时跟着解析一起走。
-库函数写 stdout 是接口缺陷（第 13 条），列进了待办。
+打印不在库里：`dns_parse_response` 只填结构体，`src/main.c` 负责把每条记录
+按 `域名 has address 地址` / `Time to live: N minutes , N seconds` 两行输出
+（第 8 节第 13 条，2026-11-29 关闭）。库的源文件连 `<stdio.h>` 都不再引用，
+`nm -u bin/libdnsclient.a` 的未定义符号里因此没有 `printf`——这一条是机械可查的，
+不是靠"我记得改过"。
 
 ## 设计要点
 
@@ -108,7 +121,7 @@ cd src/dns-client
 make              # bin/libdnsclient.a + bin/dns-client
 make lib          # 只建静态库
 make cli          # 只建命令行工具（链接 libdnsclient.a）
-make test         # 22 项报文构造 + 30 项应答解析（都离线，链接 libdnsclient.a）
+make test         # 22 项报文构造 + 38 项应答解析（都离线，链接 libdnsclient.a）
 make check        # 3 项命令行行为检查
 make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
 make bench        # 打印"暂无可量的吞吐"后正常退出
@@ -136,23 +149,25 @@ make clean
 ## 测试与验证
 
 环境：WSL2 里的 Ubuntu 22.04.5（内核 6.18.58.1-microsoft-standard-WSL2），
-gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-27 与 11-28 测。
+gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-27、11-28、11-29 测。
 
 > 换环境的原因如实记一笔：此前一直用的内网 Ubuntu 是 `192.168.31.192`，
 > 本机换到 `192.168.1.109` 网段之后那台机器不可达（`ssh Ubuntu` 在 banner
 > exchange 阶段超时，`192.168.1.0/24` 上没有开 22 端口的主机）。本机 WSL 没有
 > 装发行版，于是把 `ubuntu-base-22.04.5` 的 rootfs 导进来当验证机——gcc 版本与
-> 文档记录的一致，所以"零警告"这个结论的前提没变。
+> 文档记录的一致，所以"零警告"这个结论的前提没变。11-29 又试了一次内网那台：
+> 这次名字解析到了 `192.168.31.192`，但仍是 `Connection timed out during banner
+> exchange`，继续用 WSL。
 
 | 项目 | 结果 |
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（再加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`） |
-| `make test` | **22 + 30 项**，0 失败（默认构建与加严构建各跑一次） |
+| `make test` | **22 + 38 项**，0 失败（默认构建与加严构建各跑一次） |
 | `make check` | **3 项**，0 失败 |
-| `make sanitize` | 0 条警告，22 + 30 + 3 项全过，无 ASan/UBSan/LSan 报告 |
+| `make sanitize` | 0 条警告，22 + 38 + 3 项全过，无 ASan/UBSan/LSan 报告 |
 | 整仓 `SKIP=mysql-client` | 构建 0 警告；test / check / sanitize 全过（dns-client 之外 8 个模块的数字见各自 README） |
-| 真实查询 | `www.baidu.com` → `198.18.1.188`，与 `dig @114.114.114.114 +noall +answer` 的同一条记录一致 |
+| 真实查询 | `www.baidu.com` → `198.18.1.182`、TTL 1 秒，与 `dig @114.114.114.114 +noall +answer` 逐字段一致 |
 
 ### 报文构造的 22 项
 
@@ -165,9 +180,9 @@ gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-27 与 11-28 测。
   QNAME 紧跟其后；尾部 4 字节为 `00 01 00 01`；返回值之后直到缓冲区末尾全是
   `memset` 过的 0（缓冲区先填 `0xA5`，所以"没写"和"写 0"能区分开）。
 
-### 应答解析的 30 项
+### 应答解析的 38 项
 
-输入是 `testdata/` 的七份固定字节，每份先钉住文件字节数（字节数变了就说明
+输入是 `testdata/` 的八份固定字节，每份先钉住文件字节数（字节数变了就说明
 有人动过数据），再断言解析结果。以 `a-simple.bin`（48 字节）为例，偏移是：
 
 | 偏移 | 字节 | 含义 |
@@ -181,17 +196,34 @@ gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-27 与 11-28 测。
 | 42–43 | `00 04` | RDLENGTH = 4 |
 | 44–47 | `5d b8 d8 22` | RDATA = 93.184.216.34 |
 
-七份文件覆盖的路径与断言：
+八份文件覆盖的路径与断言：
 
 | 文件 | 覆盖 | 断言 |
 |---|---|---|
-| `a-simple.bin` | 压缩指针形式的 NAME | 1 条记录，`www.0voice.com` → `93.184.216.34` |
-| `cname-chain.bin` | CNAME 后跟 A；第二条的 NAME 用指针指向第一条 RDATA 里的域名（RFC 1035 §4.1.4 允许） | 1 条记录（只收 A），`example.com` → `93.184.216.34` |
-| `uncompressed-name.bin` | NAME 完整写出 16 字节而非 2 字节指针 | 1 条记录，`www.0voice.com` → `192.0.2.1` |
+| `a-simple.bin` | 压缩指针形式的 NAME | 1 条记录，`www.0voice.com` → `93.184.216.34`，TTL 300 |
+| `cname-chain.bin` | CNAME 后跟 A；第二条的 NAME 用指针指向第一条 RDATA 里的域名（RFC 1035 §4.1.4 允许） | 1 条记录（只收 A），`example.com` → `93.184.216.34`，**TTL 60**——CNAME 那条是 100，所以这条断言同时证明 TTL 取的是本条记录自己的 |
+| `large-ttl.bin` | TTL = 604800（超过 16 位） | 1 条记录，`www.0voice.com` → `198.51.100.7`，TTL 604800 |
+| `uncompressed-name.bin` | NAME 完整写出 16 字节而非 2 字节指针 | 1 条记录，`www.0voice.com` → `192.0.2.1`，TTL 10 |
 | `nxdomain.bin` | ANCOUNT=0、RCODE=3 | 返回 0，`*domains` 为 NULL |
 | `truncated-question.bin` | 截在 TTL 中间（len=40） | 返回 -1，`*domains` 为 NULL |
 | `truncated-rdata.bin` | 截在 RDATA 里，只剩 2 字节（len=46） | 返回 -1，`*domains` 为 NULL |
 | `bad-pointer.bin` | NAME 压缩指针指向自己 | 返回 -1，`*domains` 为 NULL |
+
+`large-ttl.bin` 是 2026-11-29 专为 TTL 这条缺陷加的。把同一批字节喂给
+**改动前的实现**（`git show HEAD:…/dnsclient.c`，函数改名后单独编译）得到：
+
+| 文件 | 改动前打印的 TTL | 改动后结构体里的 TTL |
+|---|---|---|
+| `a-simple.bin` | 0 | 300 |
+| `cname-chain.bin` | 0（CNAME 那条的 100 根本没读到） | 60 |
+| `uncompressed-name.bin` | 0 | 10 |
+| `large-ttl.bin` | **9** | 604800 |
+
+`large-ttl.bin` 那一行的 9 不是随手写的：旧实现取的是 TTL 的高 2 字节
+（`00 09`），`htons` 之后就是 9。所以"只读高 2 字节"得 9、"只读低 2 字节"得
+14976（`0x 3a 80`）、按 4 字节读才是 604800——三个值互不相同，这正是这份
+固定字节存在的意义。地址取 `198.51.100.7`（TEST-NET-2，RFC 5737），
+不指向任何真实主机。
 
 另有 6 项钉住长度形参本身：`len=11`（报文头不完整）、`len=12`（自称 1 条记录
 但一个字节的数据都没有）、`buffer` 为 NULL、`domains` 为 NULL，各断言返回 -1；
@@ -217,29 +249,28 @@ gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-27 与 11-28 测。
 内部，不算越界。这说明"加长度核对"和"开 ASan"是两道独立的防线，前者拦不住的
 是"读到缓冲区里不属于这条报文的数据"，后者拦不住这种读，两者不能互相替代。
 
-**没有**断言的：TTL（第 1、2 条未修，现在恒为 0，断言它等于 0 等于把缺陷写成
-契约）、`dns_build_request` 的 `rlen` 不足时的行为（会越界写，见第 8 节）、
-带结尾点的域名（长度字段与实际写入字节数不一致，第 9 条的另一面，另案处理）。
+**没有**断言的：`dns_build_request` 的 `rlen` 不足时的行为（会越界写，见第 8 节
+第 11 条）、带结尾点的域名（长度字段与实际写入字节数不一致，第 9 条的另一面，
+另案处理）、TTL 最高位为 1 时的处理（RFC 2181 §8 要求当作 0，第 15 条）。
+TTL 本身已经断言了（上表四行）。
 
-真实查询这一行同时暴露了第一处缺陷，也是最直观的一处：
+真实查询在 2026-11-29 的样子（这一天 TTL 第一次正确）：
 
 ```
 $ ./bin/dns-client www.baidu.com
-connect : 0
-www.baidu.com has address 198.18.1.188
-	Time to live: 0 minutes , 0 seconds
+www.baidu.com has address 198.18.1.182
+	Time to live: 0 minutes , 1 seconds
 
 $ dig @114.114.114.114 +noall +answer www.baidu.com
-www.baidu.com.		1	IN	A	198.18.1.188
+www.baidu.com.		1	IN	A	198.18.1.182
 ```
 
-地址两边一致，TTL 是 0 而 `dig` 给 1。原因在
-`ttl = htons(raw)` 那一行：TTL 是 4 字节字段（RFC 1035 §4.1.3），这里读的是
-高 2 字节、且用了方向相反的转换函数（TTL 小于 65536 时高 2 字节恒为 0）。
-这一条 2026-11-28 没有修——修它必须同时把 TTL 放进 `struct dns_item`，那和
-"把 `printf` 搬回驱动"是同一件事（第 13 条）。
+改动前同一条命令多打一行 `connect : 0`（那是调试输出，随第 13 条一起删掉了），
+TTL 打的是 `0 minutes , 0 seconds`。旧值不是"服务器给 0"，而是
+`ttl = htons(raw)` 读的高 2 字节恒为 0（TTL 小于 65536 时），
+外加方向相反的转换函数——两条缺陷（第 1、2 条）叠在同一行。
 
-地址是 `198.18.1.188` 而不是公网地址，是因为这台机器的出口被代理接管，
+地址是 `198.18.1.182` 而不是公网地址，是因为这台机器的出口被代理接管，
 `dig` 与 `dns-client` 拿到的是同一条 fake-IP 记录。这里比对的是"同一台服务器、
 同一条记录"的一致性，不是公网真实地址。
 
@@ -253,6 +284,44 @@ www.baidu.com.		1	IN	A	198.18.1.188
 留着这个目标是为了让根 `Makefile` 的 `make bench` 不必写模块例外。
 
 ## 实现记录
+
+### 2026-11-29 解析结果只填结构体：TTL 读 4 字节、打印搬回驱动
+
+11-28 收尾时留了一句话：TTL 那条不能单独修，因为它没有落脚点——解析函数把 TTL
+`printf` 出来就算完，`struct dns_item` 里没有字段，断言无从下手。所以这一天把
+三件事当成一件做完：
+
+| 改动 | 依据 | 关闭的缺陷 |
+|---|---|---|
+| `struct dns_item` 加 `uint32_t ttl`；TTL 用新增的 `read_u32` 读 4 字节、`ntohl` 转主机序 | RFC 1035 §4.1.3：TTL 是 32 位无符号整数 | 第 1 条 |
+| `type = htons(raw)` → `ntohs(raw)` | `htons` 的契约是"主机序 → 网络序"，取报文里的字段方向反了 | 第 2 条 |
+| 解析里两条 `printf`、连接管理里两条（`connect : %d` 与地址、TTL）移出库 | 库不知道 `stdout` 是否被重定向或关闭（C11 7.21.3）；`printf` 的返回值也没人看（POSIX `printf(3)` 失败返回负值） | 第 13 条 |
+| 新增 `dns_items_free`；`dns_client_commit` 加两个出参交结果，自己 `close` socket、`free` QNAME | 释放规则写两遍就会错一遍；返回前不交所有权，调用方永远拿不到结果 | 第 6 条 |
+
+TTL 为什么不能用 `ntohl(*(uint32_t *)(msg + off))`：`msg` 是 `char` 数组，
+对齐要求为 1，未对齐时按 C11 6.3.2.3p7 是未定义行为。`read_u32` 先 `memcpy`
+四字节到 `uint32_t` 变量再交给调用点转换，与 `read_u16` 同一套写法。
+
+第 2 条要如实写一句：`htons` 与 `ntohs` 在 16 位字段上是同一个运算（小端交换、
+大端恒等），所以这一处**没有**任何断言能区分改前改后——它修的是语义与可读性，
+"两个错互相抵消"的写法会误导下一个改这段的人（TTL 那行就是照抄出来的）。
+真正能被断言的是第 1 条：四份固定字节的 TTL 在改动前后分别是 0/0/0/9 与
+300/60/10/604800（见"测试与验证"的对照表）。
+
+第 6 条也是这一天才真能关的：把结果交给调用方之后，"谁释放"的问题必须有个
+答案，于是释放规则收进 `dns_items_free` 一处。验证方式是 ASan 构建下跑真实
+查询（`ASAN_OPTIONS=detect_leaks=1 ./bin/sanitize/dns-client www.baidu.com`），
+退出时没有任何 LSan 报告；改动前同样一条命令会报出 `domain` / `ip` 的泄漏。
+文件描述符泄漏 LSan 看不出来（它不是内存），只能靠代码结构保证——函数里现在
+每个 `return` 之前都 `close`，正常路径在末尾统一 `close`。
+
+打印搬走之后，`src/dnsclient.c` 连 `<stdio.h>` 都不再引用。这不是形式主义的
+洁癖：`nm -u bin/libdnsclient.a` 的未定义符号里没有 `printf`，所以"库不碰
+stdout"从"我记得改过"变成了一条可机械核对的结论。
+
+`main.c` 的输出格式与入库态逐字相同（两行，第二行以 `\t` 开头），少掉的只有
+`connect : 0` 那一行调试输出。少参数、退出码这些 CLI 契约原样保留——它们要和
+超时、错误码一起重新定义，单独改一半会更难收场。
 
 ### 2026-11-28 解析侧加边界：长度形参 + 全程核对 + 指针必须回退
 
@@ -284,8 +353,9 @@ www.baidu.com.		1	IN	A	198.18.1.188
 这是它同时解决"边界"与"游标"两件事的关键：压缩指针只算 2 字节，
 完整写出的名字算 `1 + len` 累加，调用方一句 `off += adv` 就对。
 
-没有动的：TTL（第 1 条）、`type` 的 `htons`（第 2 条）、`printf`（第 13 条）。
-前两条要等 TTL 进 `struct dns_item` 才能被断言，那和搬 `printf` 是同一件事。
+这一天没有动的：TTL（第 1 条）、`type` 的 `htons`（第 2 条）、`printf`（第 13 条）。
+前两条要等 TTL 进 `struct dns_item` 才能被断言，那和搬 `printf` 是同一件事——
+三条一起在 2026-11-29 处理（见上一节）。
 
 ### 2026-11-27 拆库：`dnsclient.h` + `libdnsclient.a` + 薄驱动
 
@@ -347,14 +417,18 @@ www.baidu.com.		1	IN	A	198.18.1.188
 
 **会算错**
 
-1. **TTL 读错字段。** `ttl = htons(raw)` 把一个 4 字节字段
+1. **TTL 读错字段。** ~~`ttl = htons(raw)` 把一个 4 字节字段
    （RFC 1035 §4.1.3：TTL 是 32 位无符号整数）当 2 字节读，读的还是高 2 字节。
-   实测 `dig` 给 1 秒、本程序给 0（见"测试与验证"）。
-2. **`type` 用 `htons` 而不是 `ntohs`。** 这一处在当前平台上不影响结果——
+   实测 `dig` 给 1 秒、本程序给 0。~~ **已修（2026-11-29）**：`read_u32` 读 4 字节
+   + `ntohl`，结果存进 `struct dns_item.ttl`；四份固定字节的 TTL 断言 300 / 60 /
+   10 / 604800，真实查询与 `dig` 同值。见"实现记录 2026-11-29"。
+2. **`type` 用 `htons` 而不是 `ntohs`。** ~~这一处在当前平台上不影响结果——
    16 位字段上 `htons` 与 `ntohs` 都是"字节序转换"，小端交换、大端恒等，
    两者数值永远相同。但语义是错的：`htons` 的契约是"主机序 → 网络序"，
-   用在"从报文里取出的字段"上方向反了。**两个错互相抵消**的写法不该留，
-   因为下一个改这段的人会照着它继续写（TTL 那处就是照抄出来的）。
+   用在"从报文里取出的字段"上方向反了。~~ **已修（2026-11-29）**：改成 `ntohs`。
+   修了也没有断言能区分，因为两个函数在 16 位字段上算出的值相同——这条改的是
+   语义，不是行为。"两个错互相抵消"的写法不该留：下一个改这段的人会照着它继续
+   写，TTL 那行就是照抄出来的。
 3. **事务 ID 可预测。** `srandom(time(NULL))` 每次调用都重置种子，同一秒内的
    两次查询会拿到同一个 ID；`random()` 本身是可预测的线性同余序列。
    RFC 5452 §9.2 要求事务 ID 与源端口不可预测，否则缓存投毒的门槛从
@@ -373,11 +447,17 @@ www.baidu.com.		1	IN	A	198.18.1.188
 
 **功能与工程缺口**
 
-6. **内存泄漏两处**：`list[cnt].domain` / `.ip` 各 `calloc` 一次，
+6. **内存泄漏两处**：~~`list[cnt].domain` / `.ip` 各 `calloc` 一次，
    `dns_client_commit` 只 `free(dns_domain)`，`question->name` 也从未释放。
    后者会在 `dns_client_commit` 返回时变成不可达块，前者在数组被 `free` 之后
    同样不可达——所以只要在 ASan/LSan 下跑一次真实查询就会报出来。现在**没有**
-   这样的用例（`dns_client_commit` 要连网，用例不调它），这条因此没有被覆盖。
+   这样的用例（`dns_client_commit` 要连网，用例不调它），这条因此没有被覆盖。~~
+   **已修（2026-11-29）**：解析结果通过出参交给调用方，释放规则收进
+   `dns_items_free` 一处；`dns_client_commit` 自己在返回前 `free(question->name)`
+   并 `close(sockfd)`（原代码连 socket 都没关）。验证：
+   `ASAN_OPTIONS=detect_leaks=1 ./bin/sanitize/dns-client www.baidu.com` 退出时
+   无 LSan 报告——改动前同一条命令会报 `domain` / `ip` 两块。文件描述符不是内存，
+   LSan 看不出来，只能靠"每个 `return` 之前都 `close`"这个结构保证。
 7. **没有超时。** `recvfrom` 是阻塞调用，服务器不回包就永久挂起。把
    `DNS_SERVER_IP` 改成不可达地址即可复现。修法：`SO_RCVTIMEO` 或 `poll`。
 8. **只支持 A 记录**（`qtype` 硬编码 1）、只解析应答里的 A 与 CNAME，
@@ -397,32 +477,45 @@ www.baidu.com.		1	IN	A	198.18.1.188
     缓冲区与"最大 UDP 应答"之间没有关系说明。
 12. **一次只查一个域名，串行。** 没有"批量 + 并发在飞（in-flight）"的结构，
     所以第 6 节说的吞吐量现在测不了。
-13. **库函数写 stdout。** `dns_parse_response` 里两条 `printf`、
+13. **库函数写 stdout。** ~~`dns_parse_response` 里两条 `printf`、
     `dns_client_commit` 里一条 `printf("connect : %d")`。C11 7.21.3 把 `stdout`
     定义为程序启动时预定义的流，库无法知道它是否被重定向、是否已关闭；
     调用方因此没法把输出接到自己的日志或缓冲里，而 `printf` 的返回值
     也从未检查（POSIX `printf(3)` 失败时返回负值并置 `errno`）。
     这是拆库之后才浮出来的——拆分前这段打印和 `main` 在同一个文件里，
-    还算"程序的输出"；拆分后它就是库在替调用方决定往哪写。
+    还算"程序的输出"；拆分后它就是库在替调用方决定往哪写。~~
+    **已修（2026-11-29）**：解析只填 `struct dns_item`，格式化输出全部搬到
+    `src/main.c`；`src/dnsclient.c` 不再包含 `<stdio.h>`，
+    `nm -u bin/libdnsclient.a` 的未定义符号里没有 `printf`。
+    顺带删掉了 `printf("connect : %d")` 那行调试输出——它的唯一作用是打印
+    `connect` 的返回值，现在 `connect` 失败直接返回 -1。
 14. **错误码不成体系。** `dns_create_question` 用 0 / -1 / -2，`dns_build_request`
     用"正数表示字节数、-1 表示错误"，`dns_client_commit` 直接透传 `recvfrom`
     的返回值。调用方无法区分"参数错""网络错""服务器拒绝"（RCODE 字段
     ——RFC 1035 §4.1.1 的 4 位应答码——从来没有被读过）。今天的拆分刻意
     没有动这些签名：改返回类型会同时改动驱动与全部用例，和"修 TTL"是两件事。
+15. **TTL 的最高位没有按 RFC 2181 §8 处理。**（2026-11-29 新增）那一节把 TTL
+    定义为"32 位有符号整数，有效值只有 31 位：最高位为 1 时必须当作 0"。
+    现在 4 字节原样 `ntohl` 之后存进 `uint32_t`，`0xFFFFFFFF` 会变成
+    4294967295 秒（约 136 年），而不是 0。修第 1 条时发现的，没有一起改：
+    它要一份"最高位为 1"的固定字节和一条独立断言，属于另一次改动。
 
 ## 待办
 
 - [x] 拆成 `include/dnsclient.h` + `libdnsclient.a` + 薄驱动（2026-11-27 完成）
 - [x] 第一批"固定输入 → 断言输出"的用例：报文构造 22 项（2026-11-27 完成）
-- [x] 补解析侧用例：`testdata/` 七份固定应答 → 断言域名、地址、条数（2026-11-28 完成，30 项）
+- [x] 补解析侧用例：`testdata/` 固定应答 → 断言域名、地址、条数（2026-11-28 完成，
+      30 项；11-29 加 `large-ttl.bin` 与 TTL 断言后共 38 项）
 - [x] 解析加边界检查：`size_t len` 形参，所有游标前进都对照真实字节数（2026-11-28 完成）
 - [x] `dns_name_read` 要求压缩指针回退，循环代替递归，防环（2026-11-28 完成）
-- [ ] 修 TTL（4 字节 + `ntohl`）与 `type`（`ntohs`）——要等 TTL 进 `struct dns_item`
-      才有可断言的地方，与下面那条一起做（`memcpy` 取值已在 2026-11-28 完成）
-- [ ] 把三条 `printf` 从库里搬回驱动（第 13 条），顺便让解析结果能被调用方
-      自己格式化——这也是"加 TTL 到 `struct dns_item`"的前置
+- [x] 修 TTL（4 字节 + `ntohl`）与 `type`（`ntohs`），TTL 进 `struct dns_item`
+      以获得可断言的地方（2026-11-29 完成，第 1、2 条）
+- [x] 把 `printf` 从库里搬回驱动（第 13 条），解析结果由调用方格式化
+      （2026-11-29 完成）
+- [x] 释放 `question->name`、`list[i].domain` / `.ip` 与 socket，并在 ASan/LSan
+      下跑一次真实查询（2026-11-29 完成，第 6 条；释放规则收进 `dns_items_free`）
+- [ ] TTL 最高位为 1 时按 RFC 2181 §8 当作 0（第 15 条，要一份新固定字节）
 - [ ] 加超时（`SO_RCVTIMEO` 或 `poll`），把"服务器不回包"变成可判定的失败
-- [ ] 释放 `question->name` 与 `list[i].domain` / `.ip`，并在 ASan/LSan 下跑一次真实查询
 - [ ] 服务器地址与端口改成参数；`inet_addr` 换成 `inet_pton` + 返回值判断
 - [ ] 支持 AAAA 与 MX，处理 TC 标志与 TCP 回退
 - [ ] 事务 ID 改用 `/dev/urandom` 或 `getrandom`，并加源端口随机化说明

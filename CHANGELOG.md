@@ -12,6 +12,62 @@
 
 ---
 
+## 2026-11-29
+
+### dns-client（第二阶段第 3 天：TTL 读 4 字节、打印搬回驱动、结果所有权归调用方；第 1、2、6、13 条关闭）
+
+11-28 收尾时留了一句："TTL 那条不能单独修，因为它没有落脚点"——解析函数把 TTL
+`printf` 出来就算完，`struct dns_item` 里没有字段，断言无从下手。这一天把四件事
+当成一件做完，因为它们互为前提：
+
+- `struct dns_item` 加 `uint32_t ttl`，解析用新增的 `read_u32` 读 4 字节再
+  `ntohl`。依据是 RFC 1035 §4.1.3：TTL 是 32 位无符号整数。原来的
+  `ttl = htons(raw)` 读的是高 2 字节、且用了方向相反的转换函数（第 1 条）。
+  `read_u32` 与 `read_u16` 同一套写法：先 `memcpy` 到对齐的局部变量再转换，
+  因为 `msg` 是 `char` 数组、对齐要求为 1，`*(uint32_t *)(msg + off)` 在未对齐时
+  按 C11 6.3.2.3p7 是未定义行为。
+- `type = htons(raw)` 改为 `ntohs(raw)`（第 2 条）。如实写一句：`htons` 与
+  `ntohs` 在 16 位字段上是同一个运算，所以这一处**没有任何断言能区分改前改后**；
+  它修的是语义。留着"两个错互相抵消"的写法会误导下一个改这段的人——TTL 那行
+  就是照抄出来的。
+- 解析里的两条 `printf` 与连接管理里的 `printf("connect : %d")` 移出库，格式化
+  输出搬到 `src/main.c`；`src/dnsclient.c` 不再包含 `<stdio.h>`。库不知道
+  `stdout` 是否被重定向或关闭（C11 7.21.3），`printf` 的返回值也从来没人看
+  （POSIX `printf(3)` 失败返回负值并置 `errno`）（第 13 条）。`connect` 失败
+  原先是打印出来后继续跑，现在直接返回 -1——`connect` 打印的唯一用途就是显示
+  那个返回值。
+- 新增 `dns_items_free(items, count)`；`dns_client_commit` 改签名为
+  `(domain, **items, *count)`，把解析结果交出去，并在返回前 `free(question->name)`
+  与 `close(sockfd)`（原代码连 socket 都没关）。释放规则因此只有一处实现，
+  调用方不必自己写循环，也就不会把"条数"和"数组容量"弄混——数组按 ANCOUNT
+  分配，只有前"条数"个元素被填过（第 6 条）。
+
+顺带记一条发现但**没有**修的：TTL 最高位为 1 时按 RFC 2181 §8 应当当作 0，
+现在的实现会把它原样当秒数用（`0xFFFFFFFF` → 约 136 年）。它要一份新的固定字节
+与一条独立断言，单独排一次，已作为第 15 条写进 README。
+
+新增 `testdata/large-ttl.bin`（48 字节，TTL = 604800）。这不是凑数：只读高 2 字节
+得 9、只读低 2 字节得 14976、按 4 字节读才是 604800，三个值互不相同，所以它
+能区分"读对了"与两种半读法。用改动前的实现跑同一批字节，四份应答打印的 TTL
+分别是 0 / 0 / 0 / **9**，改动后结构体里是 300 / 60 / 10 / 604800。
+
+验证（WSL2 Ubuntu 22.04.5，gcc 11.4.0；内网 Ubuntu 当天仍是 banner 阶段超时）：
+
+- 默认构建 0 警告；加严（十二个 `-W`，含 `-Wpedantic`、`-Wcast-qual`）0 警告。
+- `make test` 22 + **38** 项（原 30 项 + 4 条 TTL 断言 + `large-ttl.bin` 的
+  字节数/条数/域名/地址/TTL），0 失败；两种构建各跑一次。`make check` 3 项。
+- `make sanitize`：22 + 38 + 3 全过，无 ASan/UBSan/LSan 报告。
+- 真实查询 TTL 第一次正确：`www.baidu.com` → `198.18.1.182`、TTL 1 秒，与
+  `dig @114.114.114.114 +noall +answer` 逐字段一致；`example.com` 同样一致。
+- 泄漏检查：`ASAN_OPTIONS=detect_leaks=1 ./bin/sanitize/dns-client www.baidu.com`
+  退出时无任何 LSan 报告（改动前会报 `domain` / `ip`）。
+- `nm -u bin/libdnsclient.a` 的未定义符号里没有 `printf`——"库不碰 stdout"
+  从"我记得改过"变成可机械核对的结论。
+- 整仓 `SKIP=mysql-client`：构建 0 警告，test / check / sanitize 全过，
+  `make bench` 正常退出。
+
+---
+
 ## 2026-11-28
 
 ### dns-client（第二阶段第 2 天：解析侧加边界，第 4、5 条关闭）

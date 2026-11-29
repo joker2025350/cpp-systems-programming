@@ -5,9 +5,11 @@
  * 2026-11-23 作为"入库态"进仓库，2026-11-27 拆成本文件 + include/dnsclient.h +
  * 薄驱动 src/main.c。
  *
- * 2026-11-28 起进入"逐条修缺陷"：当天只改解析侧（长度形参 + 边界核对 +
- * 压缩指针必须回退，README 第 8 节第 4、5 条）。报文构造与连接管理的函数体
- * 仍未改动，第 1、2、3、6、7、8…条照旧。
+ * 2026-11-28 起进入"逐条修缺陷"：先是解析侧（长度形参 + 边界核对 +
+ * 压缩指针必须回退，README 第 8 节第 4、5 条）；2026-11-29 修了 TTL 的
+ * 4 字节读取与 `type` 的字节序转换（第 1、2 条），同时把打印从库里搬走、
+ * 把结果的释放规则收进 dns_items_free（第 6、13 条）。报文构造（第 9、11 条）
+ * 与连接管理的其余部分（第 7、10 条）仍未改动。
  *
  * 入库时为了零警告做过五处编译层改动（语义不变），逐条写在 README 的
  * "实现记录"里；这里不再重复。
@@ -19,7 +21,8 @@
 
 #include "dnsclient.h"
 
-#include <stdio.h>
+/* 没有 <stdio.h>：2026-11-29 起库里不再有任何 printf（第 13 条），
+ * 不引用 stdio 让"库不碰 stdout"这件事在编译期就成立。 */
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
@@ -163,6 +166,22 @@ static int read_u16(const unsigned char *msg, size_t len, size_t off,
 	return 0;
 }
 
+/* 同上，取 4 字节，**不做网络序转换**——TTL 是 32 位字段（RFC 1035 §4.1.3），
+ * 转换由调用点用 ntohl 完成，与 read_u16 的分工一致。
+ *
+ * 为什么不用 `ntohl(*(uint32_t *)(msg + off))`：MSG 是 char 数组，对齐要求为 1，
+ * 强制转换在未对齐时按 C11 6.3.2.3p7 是未定义行为；先把 4 字节 memcpy 到
+ * uint32_t 变量再调 ntohl，与在本机字节序下的"读出来"无关，只取决于 ntohl
+ * （它接受的就是"网络序的 32 位整数"）。
+ *
+ * 越界返回 -1，不读。 */
+static int read_u32(const unsigned char *msg, size_t len, size_t off,
+                    uint32_t *out) {
+	if (off > len || len - off < 4) return -1;
+	memcpy(out, msg + off, 4);
+	return 0;
+}
+
 /* 从 msg 的 off 处读一个域名，写成点分文本放进 out（容量 outsz，含结尾 NUL）。
  *
  * 返回值是这个域名在报文里**实际占用的字节数**（不是文本长度）：不带压缩指针
@@ -238,7 +257,9 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 	unsigned short field;
 	int querys, answers;
 	int i, cnt = 0;
-	int type, datalen, ttl;
+	int type, datalen;
+	uint32_t ttl_raw;
+	uint32_t ttl;
 	size_t off;
 	char aname[DNS_MAX_TEXT_NAME + 1];
 	char cname[DNS_MAX_TEXT_NAME + 1];
@@ -297,10 +318,12 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 		if (len - off < 10) goto bad;
 
 		if (read_u16(msg, len, off, &raw) < 0) goto bad;
-		type = htons(raw);			/* 第 2 条缺陷：这里该是 ntohs */
+		type = ntohs(raw);		/* 报文里的字段是网络序，取出来要转主机序 */
 
-		if (read_u16(msg, len, off + 4, &raw) < 0) goto bad;
-		ttl = htons(raw);			/* 第 1 条缺陷：TTL 是 4 字节，这里只读了高 2 字节 */
+		/* TTL 是 4 字节的无符号整数（RFC 1035 §4.1.3），落在 TYPE 与 CLASS
+		 * 之后：NAME | TYPE(2) | CLASS(2) | TTL(4) | RDLENGTH(2) | RDATA。 */
+		if (read_u32(msg, len, off + 4, &ttl_raw) < 0) goto bad;
+		ttl = ntohl(ttl_raw);
 
 		if (read_u16(msg, len, off + 8, &raw) < 0) goto bad;
 		datalen = (int)ntohs(raw);
@@ -321,10 +344,8 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 			memcpy(netip, msg + off, 4);
 			if (inet_ntop(AF_INET, netip, ip, sizeof(ip)) == NULL) goto bad;
 
-			/* 第 13 条：库函数写 stdout，尚未搬回驱动 */
-			printf("%s has address %s\n", aname, ip);
-			printf("\tTime to live: %d minutes , %d seconds\n", ttl / 60, ttl % 60);
-
+			/* 只填结构体，不打印。格式化输出是驱动的事：库不知道 stdout
+			 * 有没有被重定向或关掉（第 13 条，2026-11-29 关闭）。 */
 			list[cnt].domain = (char *)calloc(strlen(aname) + 1, 1);
 			if (list[cnt].domain == NULL) goto bad;
 			memcpy(list[cnt].domain, aname, strlen(aname));
@@ -332,6 +353,8 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 			list[cnt].ip = (char *)calloc(strlen(ip) + 1, 1);
 			if (list[cnt].ip == NULL) goto bad;
 			memcpy(list[cnt].ip, ip, strlen(ip));
+
+			list[cnt].ttl = ttl;
 
 			cnt ++;
 		}
@@ -343,62 +366,114 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 	return cnt;
 
 bad:
-	/* 本次改动新增了失败路径，它们必须自己收尾：已经收进 list 的字符串
-	 * 若不在这里释放，就是这次改动**新造**的一条泄漏——第 6 条讲的是
-	 * dns_client_commit 里那条（正常路径），不是这条。 */
-	for (i = 0; i < cnt; i++) {
-		free(list[i].domain);
-		free(list[i].ip);
-	}
-	free(list);
+	/* 失败路径必须自己收尾：已经收进 list 的字符串若不在这里释放，
+	 * 就是解析侧"新造"的泄漏（与第 6 条那条正常路径的泄漏不同）。 */
+	dns_items_free(list, cnt);
 	return -1;
 
 }
 
-int dns_client_commit(const char *domain) {
+void dns_items_free(struct dns_item *items, int count) {
+	int i;
 
-	int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (items == NULL) return;
+
+	for (i = 0; i < count; i++) {
+		free(items[i].domain);
+		free(items[i].ip);
+	}
+	free(items);
+}
+
+int dns_client_commit(const char *domain, struct dns_item **items, int *count) {
+
+	int ret, length, n;
+	int sockfd;
+	struct sockaddr_in servaddr = {0};
+	struct dns_header header = {0};
+	struct dns_question question = {0};
+	char request[1024] = {0};
+	char response[1024] = {0};
+	struct sockaddr_in addr;
+	socklen_t addr_len = sizeof(struct sockaddr_in);
+	struct dns_item *dns_domain = NULL;
+
+	/* 出参先清成"没有结果"，后面任何一条失败路径都因此不必再管它们。 */
+	if (items != NULL) *items = NULL;
+	if (count != NULL) *count = 0;
+
+	if (domain == NULL) return -1;
+
+	sockfd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (sockfd < 0) {
 		return -1;
 	}
 
-	struct sockaddr_in servaddr = {0};
 	servaddr.sin_family = AF_INET;
 	servaddr.sin_port = htons(DNS_SERVER_PORT);
 	servaddr.sin_addr.s_addr = inet_addr(DNS_SERVER_IP);
 
-	int ret = connect(sockfd, (struct sockaddr *)&servaddr, sizeof(servaddr));
-	printf("connect : %d\n", ret);
+	/* UDP 的 connect 不握手，只做两件事：给这个 socket 绑一个默认对端、
+	 * 过滤掉其他来源的报文（POSIX connect(3p)）。它失败说明本端没能建立
+	 * 到该地址的关联，后面的 sendto 也发不出去，所以按错误返回——
+	 * 原代码把返回值 printf 出来就不再管，那行打印随第 13 条一起去掉了。 */
+	ret = connect(sockfd, (struct sockaddr *)&servaddr, sizeof(servaddr));
+	if (ret < 0) {
+		(void)close(sockfd);
+		return -1;
+	}
 
-	struct dns_header header = {0};
-	dns_create_header(&header);
+	if (dns_create_header(&header) < 0) {
+		(void)close(sockfd);
+		return -1;
+	}
 
-	struct dns_question question = {0};
-	dns_create_question(&question, domain);
+	if (dns_create_question(&question, domain) < 0) {
+		(void)close(sockfd);
+		return -1;
+	}
 
-	char request[1024] = {0};
-	int length = dns_build_request(&header, &question, request, 1024);
+	length = dns_build_request(&header, &question, request, (int)sizeof(request));
+
+	/* QNAME 的字节已经拷进 request，这块 malloc 的缓冲区到此不再需要。
+	 * 原代码从未释放它（第 6 条的另一半），函数返回后就不可达了。 */
+	free(question.name);
+	question.name = NULL;
+
+	if (length < 0) {
+		(void)close(sockfd);
+		return -1;
+	}
 
 	/* request */
 	(void)sendto(sockfd, request, (size_t)length, 0, (struct sockaddr *)&servaddr, sizeof(struct sockaddr));
 
 	/* recvfrom */
-	char response[1024] = {0};
-	struct sockaddr_in addr;
-	socklen_t addr_len = sizeof(struct sockaddr_in);
-
-	int n = (int)recvfrom(sockfd, response, sizeof(response), 0, (struct sockaddr *)&addr, &addr_len);
-
-	struct dns_item *dns_domain = NULL;
+	n = (int)recvfrom(sockfd, response, sizeof(response), 0, (struct sockaddr *)&addr, &addr_len);
 
 	/* 只有真收到字节才交给解析。recvfrom 失败返回 -1，转成 size_t 是
 	 * SIZE_MAX，边界检查会把它当成"报文很长"而放过去——加了长度形参之后，
 	 * "传进来的是真实字节数"这条前置条件必须由调用方守住。 */
 	if (n > 0) {
-		(void)dns_parse_response(response, (size_t)n, &dns_domain);
+		int parsed = dns_parse_response(response, (size_t)n, &dns_domain);
+
+		/* parsed == 0（没有 A 记录）时 dns_domain 是 NULL，-1 时也是 NULL，
+		 * 两种情况调用方都不该拿到东西——free(NULL) 是空操作，这里不必分支。 */
+		if (parsed > 0) {
+			if (items != NULL && count != NULL) {
+				*items = dns_domain;
+				*count = parsed;
+			} else {
+				/* 调用方只要其中一项（或都不要）时，结果就得由本函数释放，
+				 * 否则交出去的所有权没有主人。 */
+				dns_items_free(dns_domain, parsed);
+			}
+		} else {
+			dns_items_free(dns_domain, 0);
+		}
 	}
 
-	free(dns_domain);
+	(void)close(sockfd);
 
 	return n;
 
