@@ -5,7 +5,7 @@
 #   make            构建静态库与命令行工具（默认）
 #   make lib        只构建静态库 bin/libdnsclient.a
 #   make cli        只构建命令行工具 bin/dns-client
-#   make test       构建并运行离线用例（报文构造 + 应答解析，链接 libdnsclient.a）
+#   make test       构建并运行离线用例（报文构造 + 应答解析 + 连接管理，链接 libdnsclient.a）
 #   make check      跑命令行行为检查（缺参数、退出码、输出）
 #   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
 #   make bench      暂无吞吐可量，打印原因后正常退出
@@ -46,6 +46,7 @@ LIB      := $(OUT)/libdnsclient.a
 CLI      := $(OUT)/dns-client
 TESTMSG  := $(OUT)/test_message
 TESTRESP := $(OUT)/test_response
+TESTNET  := $(OUT)/test_net
 
 LIB_OBJ  := $(OUT)/dnsclient.o
 CLI_OBJ  := $(OUT)/main.o
@@ -80,11 +81,18 @@ $(TESTMSG): tests/test_message.c $(LIB) | $(OUT)
 $(TESTRESP): tests/test_response.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
 
-test: $(TESTMSG) $(TESTRESP)
+# 连接管理的用例（2026-11-30）。它自己 bind 127.0.0.1 上的临时端口，不需要
+# testdata/，也不需要外网；超时用例会真的等 150 ms，整套跑完约 0.2 秒。
+$(TESTNET): tests/test_net.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
+
+test: $(TESTMSG) $(TESTRESP) $(TESTNET)
 	@echo
 	@$(TESTMSG)
 	@echo
 	@$(TESTRESP) testdata
+	@echo
+	@$(TESTNET)
 
 check: $(CLI)
 	@sh tests/smoke.sh $(CLI)
@@ -95,11 +103,13 @@ sanitize:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitize \
 		CFLAGS='$(CFLAGS) $(SAN_FLAGS)' sanitize-run
 
-sanitize-run: all $(TESTMSG) $(TESTRESP)
+sanitize-run: all $(TESTMSG) $(TESTRESP) $(TESTNET)
 	@echo "\n--- 报文构造用例（ASan + UBSan）---"
 	@$(TESTMSG)
 	@echo "\n--- 应答解析用例（ASan + UBSan）---"
 	@$(TESTRESP) testdata
+	@echo "\n--- 连接管理用例（ASan + UBSan）---"
+	@$(TESTNET)
 	@echo "\n--- 命令行行为（ASan + UBSan）---"
 	@sh tests/smoke.sh $(CLI)
 

@@ -7,12 +7,13 @@
 2026-11-23 以"入库态"进仓库（单文件、五个函数全 `static`），2026-11-27 拆成
 `include/dnsclient.h` + `libdnsclient.a` + 薄驱动。拆分只改链接属性与文件位置，
 函数体一行没动。2026-11-28 起按第 9 节的顺序逐条修缺陷：11-28 动解析侧的边界，
-11-29 动 TTL 的字段宽度、`type` 的字节序转换与"库不写 stdout"。
+11-29 动 TTL 的字段宽度、`type` 的字节序转换与"库不写 stdout"，11-30 给连接管理
+加了接收超时，并把目标地址、端口、超时提成 `dns_client_query` 的形参。
 
-当前状态一句话：报文构造与应答解析各有一批离线断言钉住了字节（22 + 38 项），
-解析结果（域名、地址、TTL）只填结构体、由驱动格式化；第 8 节列的 15 条里已修
-6 条（第 1、2、4、5、6、13 条），其余 9 条原样。连接管理仍只有"能查出结果"
-这一个证据。
+当前状态一句话：报文构造、应答解析、连接管理各有一批离线断言钉住了字节与行为
+（22 + 38 + 16 项），解析结果（域名、地址、TTL）只填结构体、由驱动格式化；
+第 8 节列的 15 条里已修 7 条（第 1、2、4、5、6、7、13 条），第 10 条修了一半
+（库不再写死服务器，驱动还只查默认值），其余 7 条原样。
 
 ## 目录结构
 
@@ -20,7 +21,7 @@
 src/dns-client/
 ├── Makefile              all / lib / cli / test / check / sanitize / bench / clean
 ├── README.md             本文件
-├── include/dnsclient.h   对外接口：3 个结构体、6 个函数、2 个常量
+├── include/dnsclient.h   对外接口：3 个结构体、7 个函数、3 个常量
 ├── src/dnsclient.c       实现（is_pointer / read_u16 / read_u32 / dns_name_read 是文件内 static）
 ├── src/main.c            薄驱动：看参数、调库、按记录打印、释放
 ├── testdata/             8 份固定应答字节，字节数本身就是文档语义
@@ -35,6 +36,7 @@ src/dns-client/
 └── tests/
     ├── test_message.c    22 项：报文构造的逐字节断言（链接 libdnsclient.a）
     ├── test_response.c   38 项：解析固定应答（含 TTL）、拒绝坏报文
+    ├── test_net.c        16 项：连接管理（回环上的沉默对端、无人监听、参数契约）
     └── smoke.sh          3 项：命令行行为（缺参数、退出码、无输出）
 ```
 
@@ -53,12 +55,19 @@ src/dns-client/
 | `dns_build_request` | header → QNAME → QTYPE → QCLASS 顺序写入 `request` | **写入的字节数** / -1 |
 | `dns_parse_response` | 解析应答，把 A 记录（域名、地址、TTL）收进 `struct dns_item` 数组；不写 stdout | 记录条数（可为 0）/ -1（参数、报文或分配失败） |
 | `dns_items_free` | 释放一整组记录：每条的 `domain` / `ip` + 数组本身 | 无返回值；`items` 为 `NULL` 时空操作 |
-| `dns_client_commit` | 建 socket、发请求、收应答、交给解析，并把结果从两个出参交出来 | `recvfrom` 的字节数 / -1 |
+| `dns_client_query` | 向给定的 `server_ip:port` 发一次 A 记录查询，最多等 `timeout_ms` 毫秒；收到应答交给解析，结果从两个出参交出来 | 收到的字节数 / `DNS_ERR_TIMEOUT` / -1 |
+| `dns_client_commit` | 同上，但用模块默认值（`114.114.114.114`、53、2000 ms） | 同上 |
 
 三个结构体（`dns_header` / `dns_question` / `dns_item`）在头文件里是可见的，
 没做不透明句柄：报文是**按字段直接写内存**的，调用方必须先有一块可写的
 `struct dns_header`。要封成句柄就得同时引入一对构造/析构函数，那已经属于接口
 设计，会和"先修哪条缺陷"纠缠在一起，单独排一次更清楚。
+
+`dns_client_query` 是 2026-11-30 从 `dns_client_commit` 里分出来的：一次查询的
+"发给谁、发到哪个端口、等多久"三件事原来都是编译期常量，于是"对端不回"这条路径
+既不能在调用方处置，也不能在用例里断言——断言需要把包发到一个已知不会有人应答的
+地方，而目标地址改不了。`dns_client_commit` 保留下来做默认值的便捷入口，
+驱动还没开始收这些参数（CLI 契约与错误码一起重定义，见第 8 节第 14 条）。
 
 内存归属写在头文件的注释里，这里重复一遍，因为它是最容易漏的地方：
 
@@ -68,10 +77,22 @@ src/dns-client/
   自己写循环，也就不会把"条数"和"数组容量"弄混——数组是按 ANCOUNT 分配的，
   只有前 `条数` 个元素被填过。
 
-`dns_client_commit` 不再自己持有解析结果：两个出参（`items`、`count`）把它交给
+`dns_client_query` 不再自己持有解析结果：两个出参（`items`、`count`）把它交给
 调用方，两个都传 `NULL` 时由它就地释放。2026-11-29 之前它只 `free` 了数组，
 每条的 `domain` / `ip` 与 `question->name` 都泄漏，`socket` 也没 `close`
 （第 8 节第 6 条，已修）。
+
+**超时是单独一个返回码**（2026-11-30）。`recvfrom` 超时时 `errno` 是 `EAGAIN` /
+`EWOULDBLOCK`，函数把它翻成 `DNS_ERR_TIMEOUT`（-2）；其余失败仍是 -1。分成两个码
+是因为处置方式不同：对端不回可以换服务器或重试，对端回了一份坏报文重试多少次
+都是同一个结果。不用 `errno` 传这个信息，是因为它随时会被下一个库调用覆盖
+（POSIX `errno(3p)`：任何函数都可能改它），调用方没法拿着它穿过几次函数调用。
+两个码都小于 0，旧的 `if (ret < 0)` 判断不受影响。
+
+`timeout_ms <= 0` 表示不设上限（POSIX `setsockopt(2)`：`timeval` 两个成员都为 0
+就是"不设超时"，这正是该选项的默认值），退回"一直阻塞到有包或出错"的旧行为；
+调用方自己负责保证对端会回包。这条分支没有用例——没有"会回包的对端"时，
+"不设超时"和"超时特别长"在外部观察上无法区分，等 12-01 的假服务器。
 
 `dns_parse_response` 的第二个形参是**实际收到的字节数**，直接把 `recvfrom` 的
 返回值传进去即可（两者类型都是能装下字节数的整型，这里统一用 `size_t`）。
@@ -121,7 +142,7 @@ cd src/dns-client
 make              # bin/libdnsclient.a + bin/dns-client
 make lib          # 只建静态库
 make cli          # 只建命令行工具（链接 libdnsclient.a）
-make test         # 22 项报文构造 + 38 项应答解析（都离线，链接 libdnsclient.a）
+make test         # 22 项报文构造 + 38 项应答解析 + 16 项连接管理（都离线，链接 libdnsclient.a）
 make check        # 3 项命令行行为检查
 make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
 make bench        # 打印"暂无可量的吞吐"后正常退出
@@ -134,8 +155,10 @@ make clean
 ./bin/dns-client www.baidu.com
 ```
 
-服务器地址与端口硬编码在 `src/dnsclient.c` 的两个宏里：`DNS_SERVER_IP` 为
-`114.114.114.114`，`DNS_SERVER_PORT` 为 53。改服务器要改源码重编——这本身是待办之一。
+服务器地址、端口、超时的默认值在 `src/dnsclient.c` 的三个宏里：`DNS_SERVER_IP` 为
+`114.114.114.114`、`DNS_SERVER_PORT` 为 53、`DNS_TIMEOUT_MS` 为 2000。它们只影响
+`dns_client_query` 的便捷包装 `dns_client_commit`；要用别的服务器得调
+`dns_client_query`，而驱动还没有收这些参数的命令行选项——那是待办之一。
 
 `-D_DEFAULT_SOURCE` 必须跟 `-D_POSIX_C_SOURCE=200809L` 一起给：`random` / `srandom` /
 `bzero` 是 BSD/SVID 遗留接口，glibc 把它们藏在 `__USE_MISC` 之后，而只开
@@ -148,8 +171,9 @@ make clean
 
 ## 测试与验证
 
-环境：WSL2 里的 Ubuntu 22.04.5（内核 6.18.58.1-microsoft-standard-WSL2），
-gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-27、11-28、11-29 测。
+环境：内网 Ubuntu 22.04.5（`192.168.31.192`，内核 `6.8.0-149-generic`），
+gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-30 测；11-27 至 11-29 的
+数字是在 WSL2 里的同版本 gcc 上测的（原因见下）。
 
 > 换环境的原因如实记一笔：此前一直用的内网 Ubuntu 是 `192.168.31.192`，
 > 本机换到 `192.168.1.109` 网段之后那台机器不可达（`ssh Ubuntu` 在 banner
@@ -157,17 +181,20 @@ gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-27、11-28、11-29 测�
 > 装发行版，于是把 `ubuntu-base-22.04.5` 的 rootfs 导进来当验证机——gcc 版本与
 > 文档记录的一致，所以"零警告"这个结论的前提没变。11-29 又试了一次内网那台：
 > 这次名字解析到了 `192.168.31.192`，但仍是 `Connection timed out during banner
-> exchange`，继续用 WSL。
+> exchange`，继续用 WSL。**11-30 内网那台恢复可达**（本机回到 `192.168.31.161`），
+> 下面这一组数字是回到它上面测的：`192.168.31.192`、Ubuntu 22.04.5、内核
+> `6.8.0-149-generic`、gcc 11.4.0、16 线程。
 
 | 项目 | 结果 |
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（再加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`） |
-| `make test` | **22 + 38 项**，0 失败（默认构建与加严构建各跑一次） |
+| `make test` | **22 + 38 + 16 项**，0 失败（默认构建与加严构建各跑一次） |
 | `make check` | **3 项**，0 失败 |
-| `make sanitize` | 0 条警告，22 + 38 + 3 项全过，无 ASan/UBSan/LSan 报告 |
-| 整仓 `SKIP=mysql-client` | 构建 0 警告；test / check / sanitize 全过（dns-client 之外 8 个模块的数字见各自 README） |
-| 真实查询 | `www.baidu.com` → `198.18.1.182`、TTL 1 秒，与 `dig @114.114.114.114 +noall +answer` 逐字段一致 |
+| `make sanitize` | 0 条警告，22 + 38 + 16 + 3 项全过，无 ASan/UBSan/LSan 报告 |
+| 整仓 `SKIP=mysql-client` | 构建 0 警告；test / check / sanitize / bench 全过（dns-client 之外 8 个模块的数字见各自 README） |
+| 真实查询 | `www.baidu.com` → `www.a.shifen.com` → `183.2.172.177`、TTL 603 秒，与 `dig @114.114.114.114 +noall +answer` 逐字段一致，耗时 18 ms |
+| 沉默对端 | 改动前：3 秒仍未返回，被 `timeout 3` 杀掉（退出码 124）；改动后：2023 ms 返回 `DNS_ERR_TIMEOUT`，`errno` 11（`EAGAIN`） |
 
 ### 报文构造的 22 项
 
@@ -254,6 +281,40 @@ gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-11-27、11-28、11-29 测�
 另案处理）、TTL 最高位为 1 时的处理（RFC 2181 §8 要求当作 0，第 15 条）。
 TTL 本身已经断言了（上表四行）。
 
+### 连接管理的 16 项
+
+`tests/test_net.c`，2026-11-30 新加。它不连任何真实 DNS 服务器：对端是本进程在
+`127.0.0.1` 上 bind 的一个 UDP socket，**收下包但永远不回**——对发送方来说，
+这正好是"服务器不回包"这个场景，而且是本地构造的，与网络状况无关。
+
+| 断言 | 说明 |
+|---|---|
+| 返回 `DNS_ERR_TIMEOUT` | 沉默对端 + `timeout_ms = 150` |
+| `errno` 仍是 `EAGAIN` / `EWOULDBLOCK` | 函数内部 `close` 的收尾动作没有把它冲掉 |
+| `*items` 为 `NULL`、`*count` 为 0 | 调用前故意写成非初值（栈上结构体的地址、`count = 7`），验证入口无条件清空 |
+| 实测等待 ≥ 150 ms 且 < 2150 ms | 下界不留余量：内核的超时只会晚到不会早到；上界用来排除"因别的原因晚返回"。实测 156 ms |
+| 对端收到 1 条 29 字节数据报 | 12 字节头 + 13 字节 QNAME（`07 example 03 com 00`）+ 4 字节 QTYPE/QCLASS |
+| 报文头 Flags=0x0100、QDCOUNT=1、其余计数 0 | 逐字节比对，事务 ID 那 2 字节是随机的，不参与 |
+| QNAME 与 QTYPE/QCLASS 逐字节正确 | 这是"发出去的字节"这条断言的第二处独立证据（第一处是 `test_message.c`） |
+| 无人监听的端口返回 -1 而不是超时 | 回环上向未监听的 UDP 端口发包会收到 ICMP port unreachable（RFC 1122 §4.1.3.3），已 `connect` 的 socket 下次接收时以 `ECONNREFUSED` 失败 |
+| 地址串非法 / 域名指针为 NULL / 地址指针为 NULL 各返回 -1 | `inet_pton` 的 0 分支与参数检查，都在建 socket 之前返回 |
+
+**改动前后的对比**（同一天测，靶子都是 `127.0.0.1:55353` 上一个只 bind 不回包的
+socket）。旧程序是把 `git show HEAD:…/dnsclient.c` 导出后只改两个宏
+（`DNS_SERVER_IP` → `"127.0.0.1"`、`DNS_SERVER_PORT` → 55353）编出来的，
+逻辑一字未动：
+
+| | 旧实现 | 新实现 |
+|---|---|---|
+| 返回 | 3 秒仍未返回，被 `timeout 3` 杀掉（退出码 124） | 2023 ms 返回 `-2` |
+| `errno` | — | 11（`EAGAIN`，`strerror` 是 "Resource temporarily unavailable"） |
+| 结果出参 | — | `count = 0` |
+
+"被 `timeout` 杀掉"这个结论要写清楚它的边界：它只证明"3 秒内没返回"，不证明
+"永远不返回"。`recvfrom` 不带 `SO_RCVTIMEO` 时等的是"有包或出错"，如果对端在
+3 秒之后回包，旧实现照样会返回——问题在于**过期**的应答与查询不再对应，
+而调用方没有任何办法给这段等待设上限。
+
 真实查询在 2026-11-29 的样子（这一天 TTL 第一次正确）：
 
 ```
@@ -274,6 +335,23 @@ TTL 打的是 `0 minutes , 0 seconds`。旧值不是"服务器给 0"，而是
 `dig` 与 `dns-client` 拿到的是同一条 fake-IP 记录。这里比对的是"同一台服务器、
 同一条记录"的一致性，不是公网真实地址。
 
+2026-11-30 换回内网那台验证机（出口不经过代理）再跑一次，拿到的是真实记录，
+顺带把 CNAME 这一条路径也走到了——应答里第一条是 `www.baidu.com` 的 CNAME、
+第二条才是 A 记录，程序只收 A 记录、域名取的是那条记录自己的 NAME：
+
+```
+$ ./bin/dns-client www.baidu.com
+www.a.shifen.com has address 183.2.172.177
+	Time to live: 10 minutes , 3 seconds        # 603 秒
+
+$ dig @114.114.114.114 +noall +answer www.baidu.com
+www.baidu.com.		603	IN	CNAME	www.a.shifen.com.
+www.a.shifen.com.	603	IN	A	183.2.172.177
+```
+
+单次查询从发起进程到打印结束 18 ms（`time` 的 real），比默认的 2000 ms 超时小
+两个数量级——这个余量就是"正常情况根本碰不到超时"的意思。
+
 ## 性能
 
 没有测量，也不打算在现阶段测。单次查询的墙钟时间几乎全是到 DNS 服务器的 RTT
@@ -284,6 +362,49 @@ TTL 打的是 `0 minutes , 0 seconds`。旧值不是"服务器给 0"，而是
 留着这个目标是为了让根 `Makefile` 的 `make bench` 不必写模块例外。
 
 ## 实现记录
+
+### 2026-11-30 连接管理：接收超时，把"发给谁、等多久"提成形参
+
+待办里的下一件事是"加超时，把'服务器不回包'变成可判定的失败"。动手时发现它不能
+单独做：超时这条路径要断言，就得把包发到一个**已知不会有人应答**的地方，
+而服务器地址是宏（第 10 条），用例改不了靶子。所以这一天把三件事当成一件做完：
+
+| 改动 | 依据 | 关闭的缺陷 |
+|---|---|---|
+| `dns_client_query(domain, server_ip, port, timeout_ms, **items, *count)`；`dns_client_commit` 退化成用默认值的包装 | 一次查询的"发给谁、发到哪个端口、等多久"本来就该由调用方决定 | 第 10 条的一半 |
+| `setsockopt(SO_RCVTIMEO)`，`timeout_ms > 0` 时才设 | POSIX `recvfrom(3p)`：设了 `SO_RCVTIMEO` 的读操作到点以 `EAGAIN` 失败；`setsockopt(2)`：`timeval` 全 0 表示不设超时，跳过调用与设 0 等价 | 第 7 条 |
+| `recvfrom` 失败时按 `errno` 分成 `DNS_ERR_TIMEOUT`（-2）与 -1，并还原 `errno` | 超时该重试或换服务器，坏报文重试无用——两种失败要能分开 | 第 14 条的一小块 |
+| `inet_addr` → `inet_pton`，返回值不等于 1 就返回 -1 | `inet_addr` 把"格式不对"与 `255.255.255.255` 混成 `INADDR_NONE`（POSIX `inet_addr(3p)`）；地址由调用方给出之后，这个混淆会把拼错的字符串变成"发给广播地址" | 第 10 条的另一半 |
+
+为什么用 `SO_RCVTIMEO` 而不是 `poll` + `recvfrom`：`poll` 那套要自己算剩余时间，
+每被信号打断一次（`EINTR`）就得重算，而"剩余时间"必须用单调时钟算，用墙钟会随
+系统时间调整跳变。`SO_RCVTIMEO` 把等待放进内核的 `recvfrom` 内部，调用点只有
+一处。代价是精度受内核时钟中断粒度限制（常见 1~4 ms），对秒级超时无所谓。
+
+`inet_pton` 换掉 `inet_addr` 不是顺手的清理：地址变成形参之后，一个拼错的字符串
+会让 `inet_addr` 返回 `INADDR_NONE`，而那正是 `255.255.255.255` 的数值——
+把"用户打错了"变成"把查询广播出去"，是一个由这次改动**引入**的风险。
+
+`DNS_ERR_TIMEOUT` 没有走 `errno`：`errno` 随时会被下一个库调用覆盖
+（POSIX `errno(3p)`：任何函数都可能改它），调用方没法拿着它穿过几次函数调用。
+函数内部对 `errno` 只做一件事——`close` 之前先存下来、关完再放回去，
+免得收尾动作覆盖掉调用方要看的那个值。
+
+新增 `tests/test_net.c` 16 项。它不连真实服务器，对端是本进程在 `127.0.0.1`
+上 bind 的 UDP socket，收下包但永远不回——"服务器不回包"这个场景因此与网络状况
+无关。用例里同时断言了两件事：等了多久（156 ms 贴住设定的 150 ms），以及
+**发出去的字节**（对端队列里那条数据报逐字节比对）。后者是"请求真的发出去了"
+的独立证据，与 `test_message.c` 断言"构造出来的字节"是两条不同的路径。
+
+这一天没有做、也不打算硬塞进同一天的：
+
+- 驱动的命令行仍只查默认服务器、仍以 0 退出。`CLI 契约`（用法、返回码反映
+  查询结果）要和错误码体系一起改，已经写进待办。
+- `timeout_ms <= 0` 这条分支没有用例。没有"会回包的对端"时，"不设超时"和
+  "超时特别长"在外部观察上无法区分，等 12-01 的假服务器一起做。
+- 第 14 条（错误码不成体系）只前进了一小步：`DNS_ERR_TIMEOUT` 是一个固定的码，
+  但 `dns_create_question` 仍然用 0 / -1 / -2，`dns_build_request` 仍然用
+  "正数表示字节数"。整条要改签名，会和驱动与全部用例一起动。
 
 ### 2026-11-29 解析结果只填结构体：TTL 读 4 字节、打印搬回驱动
 
@@ -458,8 +579,13 @@ stdout"从"我记得改过"变成了一条可机械核对的结论。
    `ASAN_OPTIONS=detect_leaks=1 ./bin/sanitize/dns-client www.baidu.com` 退出时
    无 LSan 报告——改动前同一条命令会报 `domain` / `ip` 两块。文件描述符不是内存，
    LSan 看不出来，只能靠"每个 `return` 之前都 `close`"这个结构保证。
-7. **没有超时。** `recvfrom` 是阻塞调用，服务器不回包就永久挂起。把
-   `DNS_SERVER_IP` 改成不可达地址即可复现。修法：`SO_RCVTIMEO` 或 `poll`。
+7. **没有超时。** ~~`recvfrom` 是阻塞调用，服务器不回包就永久挂起。把
+   `DNS_SERVER_IP` 改成不可达地址即可复现。修法：`SO_RCVTIMEO` 或 `poll`。~~
+   **已修（2026-11-30）**：`dns_client_query` 用 `SO_RCVTIMEO` 设上限，
+   超时返回 `DNS_ERR_TIMEOUT`（-2），其余失败仍是 -1。实测同一个沉默对端：
+   旧实现 3 秒仍未返回（被 `timeout 3` 杀掉，退出码 124），新实现 2023 ms 返回
+   `-2`、`errno` 为 `EAGAIN`。见"实现记录 2026-11-30"。
+   驱动仍用 2000 ms 的默认值，命令行没有把超时开出来。
 8. **只支持 A 记录**（`qtype` 硬编码 1）、只解析应答里的 A 与 CNAME，
    MX/TXT/AAAA 一律跳过；也不处理 TC 标志（应答被截断时应改用 TCP 重试，
    RFC 1035 §4.2.1）。
@@ -472,6 +598,11 @@ stdout"从"我记得改过"变成了一条可机械核对的结论。
 10. **服务器与端口硬编码**，无法命令行指定；`inet_addr` 失败返回
     `INADDR_NONE`（`255.255.255.255`），与合法地址不可区分，且不支持 IPv6
     （POSIX `inet_addr(3p)` 的返回值语义）。
+    **已修一半（2026-11-30）**：库这一层不再写死——`dns_client_query` 的目标地址、
+    端口、超时都在形参里，地址改用 `inet_pton` 校验（返回值 1/0/-1 三态）。
+    `dns_client_commit` 与驱动的命令行仍只查默认服务器。
+    剩下的一半（命令行收 `-s`/`-p`/`-t`）与第 14 条一起做。
+    IPv6 仍未支持：`struct sockaddr_in` 与 `AF_INET` 是写死的。
 11. **`recvfrom` 用 1024 字节缓冲区**，而 `DNS_SERVER_IP` 那台服务器对大应答会置 TC 位
     （RFC 1035 §4.2.1：UDP 应答超过 512 字节时截断并把 TC 置 1）。
     缓冲区与"最大 UDP 应答"之间没有关系说明。
@@ -515,7 +646,14 @@ stdout"从"我记得改过"变成了一条可机械核对的结论。
 - [x] 释放 `question->name`、`list[i].domain` / `.ip` 与 socket，并在 ASan/LSan
       下跑一次真实查询（2026-11-29 完成，第 6 条；释放规则收进 `dns_items_free`）
 - [ ] TTL 最高位为 1 时按 RFC 2181 §8 当作 0（第 15 条，要一份新固定字节）
-- [ ] 加超时（`SO_RCVTIMEO` 或 `poll`），把"服务器不回包"变成可判定的失败
-- [ ] 服务器地址与端口改成参数；`inet_addr` 换成 `inet_pton` + 返回值判断
+- [x] 加超时（`SO_RCVTIMEO`），把"服务器不回包"变成可判定的失败
+      （2026-11-30 完成，第 7 条；超时占一个独立返回码 `DNS_ERR_TIMEOUT`）
+- [x] 库这一层的服务器地址、端口、超时改成形参，`inet_addr` 换成 `inet_pton`
+      （2026-11-30 完成，第 10 条的一半，见 `dns_client_query`）
+- [ ] 命令行收 `-s 服务器` / `-p 端口` / `-t 超时毫秒`，退出码区分
+      "成功 / 无记录 / 超时 / 其它失败"——CLI 契约与第 14 条一起改
+- [ ] `timeout_ms <= 0`（不设上限）这条分支补用例，需要"会回包的对端"
+- [ ] 起一个本机假 DNS 服务器（收到请求、按固定字节回一份应答），断言解析结果
+      ——12-01
 - [ ] 支持 AAAA 与 MX，处理 TC 标志与 TCP 回退
 - [ ] 事务 ID 改用 `/dev/urandom` 或 `getrandom`，并加源端口随机化说明

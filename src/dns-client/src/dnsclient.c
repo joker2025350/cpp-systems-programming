@@ -8,8 +8,9 @@
  * 2026-11-28 起进入"逐条修缺陷"：先是解析侧（长度形参 + 边界核对 +
  * 压缩指针必须回退，README 第 8 节第 4、5 条）；2026-11-29 修了 TTL 的
  * 4 字节读取与 `type` 的字节序转换（第 1、2 条），同时把打印从库里搬走、
- * 把结果的释放规则收进 dns_items_free（第 6、13 条）。报文构造（第 9、11 条）
- * 与连接管理的其余部分（第 7、10 条）仍未改动。
+ * 把结果的释放规则收进 dns_items_free（第 6、13 条）；2026-11-30 给连接管理
+ * 加了接收超时（第 7 条），并把目标地址、端口、超时提成 `dns_client_query`
+ * 的形参（第 10 条的一半）。报文构造（第 9、11 条）仍未改动。
  *
  * 入库时为了零警告做过五处编译层改动（语义不变），逐条写在 README 的
  * "实现记录"里；这里不再重复。
@@ -27,14 +28,22 @@
 #include <strings.h>
 #include <stdlib.h>
 #include <time.h>
+#include <errno.h>
 
 #include <sys/socket.h>
+#include <sys/time.h>		/* struct timeval：SO_RCVTIMEO 的取值类型 */
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
 
 #define DNS_SERVER_PORT		53
 #define DNS_SERVER_IP		"114.114.114.114"
+
+/* 默认接收超时（毫秒）。取值只影响 dns_client_commit 这一个便捷入口；
+ * dns_client_query 要多少由调用方给。2 秒的依据：同一台服务器上正常应答的
+ * 往返时间在毫秒级（README"性能"一节），而 RFC 1035 §4.2.1 建议的 UDP 重传
+ * 间隔是秒级——等满两秒还没收到，就不该再等。 */
+#define DNS_TIMEOUT_MS		2000
 
 #define DNS_HOST			0x01
 #define DNS_CNAME			0x05
@@ -385,11 +394,13 @@ void dns_items_free(struct dns_item *items, int count) {
 	free(items);
 }
 
-int dns_client_commit(const char *domain, struct dns_item **items, int *count) {
+int dns_client_query(const char *domain, const char *server_ip,
+                     unsigned short port, int timeout_ms,
+                     struct dns_item **items, int *count) {
 
 	int ret, length, n;
 	int sockfd;
-	struct sockaddr_in servaddr = {0};
+	struct sockaddr_in servaddr;
 	struct dns_header header = {0};
 	struct dns_question question = {0};
 	char request[1024] = {0};
@@ -402,16 +413,37 @@ int dns_client_commit(const char *domain, struct dns_item **items, int *count) {
 	if (items != NULL) *items = NULL;
 	if (count != NULL) *count = 0;
 
-	if (domain == NULL) return -1;
+	if (domain == NULL || server_ip == NULL) return -1;
+
+	/* 地址在这里就校验，而不是留给 inet_addr：后者的返回值把"格式不对"
+	 * 与 255.255.255.255 混成一个 INADDR_NONE，目标地址由调用方给出之后，
+	 * 这个混淆会把拼错的字符串变成"发给广播地址"。inet_pton 的三种返回
+	 * 分别是 1 成功、0 格式不对、-1 地址族不支持（POSIX inet_pton(3p)），
+	 * 这里只接受 1。 */
+	memset(&servaddr, 0, sizeof(servaddr));
+	servaddr.sin_family = AF_INET;
+	servaddr.sin_port = htons(port);
+	if (inet_pton(AF_INET, server_ip, &servaddr.sin_addr) != 1) return -1;
 
 	sockfd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (sockfd < 0) {
 		return -1;
 	}
 
-	servaddr.sin_family = AF_INET;
-	servaddr.sin_port = htons(DNS_SERVER_PORT);
-	servaddr.sin_addr.s_addr = inet_addr(DNS_SERVER_IP);
+	/* 接收超时（第 7 条）。timeout_ms <= 0 时不设：POSIX 规定 timeval 两个
+	 * 成员都为 0 表示"不设超时"，那正是这个选项的默认值，所以跳过调用
+	 * 与设成 0 等价——少一次可能失败的 setsockopt。 */
+	if (timeout_ms > 0) {
+		struct timeval tv;
+
+		tv.tv_sec = timeout_ms / 1000;
+		tv.tv_usec = (timeout_ms % 1000) * 1000;
+
+		if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+			(void)close(sockfd);
+			return -1;
+		}
+	}
 
 	/* UDP 的 connect 不握手，只做两件事：给这个 socket 绑一个默认对端、
 	 * 过滤掉其他来源的报文（POSIX connect(3p)）。它失败说明本端没能建立
@@ -448,13 +480,27 @@ int dns_client_commit(const char *domain, struct dns_item **items, int *count) {
 	/* request */
 	(void)sendto(sockfd, request, (size_t)length, 0, (struct sockaddr *)&servaddr, sizeof(struct sockaddr));
 
-	/* recvfrom */
+	/* recvfrom：设过 SO_RCVTIMEO 之后，这一句最多阻塞 timeout_ms 毫秒。 */
 	n = (int)recvfrom(sockfd, response, sizeof(response), 0, (struct sockaddr *)&addr, &addr_len);
 
-	/* 只有真收到字节才交给解析。recvfrom 失败返回 -1，转成 size_t 是
-	 * SIZE_MAX，边界检查会把它当成"报文很长"而放过去——加了长度形参之后，
-	 * "传进来的是真实字节数"这条前置条件必须由调用方守住。 */
-	if (n > 0) {
+	if (n < 0) {
+		/* 超时的标志是 errno == EAGAIN 或 EWOULDBLOCK（POSIX recvfrom(3p)：
+		 * 设了 SO_RCVTIMEO 的读操作到点时以 EAGAIN 失败）。close 自身失败
+		 * 也会改 errno，所以先存下来、关完再放回去——调用方按 errno 分支时
+		 * 不该被本函数的收尾动作影响。 */
+		int saved = errno;
+
+		(void)close(sockfd);
+		errno = saved;
+
+		if (saved == EAGAIN || saved == EWOULDBLOCK) return DNS_ERR_TIMEOUT;
+		return -1;
+	}
+
+	/* 只有真收到字节才交给解析。n == 0（合法的零长度数据报）时照样交给
+	 * 解析：长度 0 会在 dns_parse_response 的第一道检查（len < 12）被拒，
+	 * 比在这里另开一个分支更省事，也不会漏掉"收到 0 字节"这个事实。 */
+	{
 		int parsed = dns_parse_response(response, (size_t)n, &dns_domain);
 
 		/* parsed == 0（没有 A 记录）时 dns_domain 是 NULL，-1 时也是 NULL，
@@ -477,4 +523,9 @@ int dns_client_commit(const char *domain, struct dns_item **items, int *count) {
 
 	return n;
 
+}
+
+int dns_client_commit(const char *domain, struct dns_item **items, int *count) {
+	return dns_client_query(domain, DNS_SERVER_IP, DNS_SERVER_PORT,
+	                        DNS_TIMEOUT_MS, items, count);
 }

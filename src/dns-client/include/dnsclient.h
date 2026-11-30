@@ -5,13 +5,15 @@
  *
  *   报文构造   dns_create_header / dns_create_question / dns_build_request
  *   应答解析   dns_parse_response
- *   连接管理   dns_client_commit（建 socket、发请求、收应答、交给解析）
+ *   连接管理   dns_client_query（目标地址、端口、超时都由调用方给）
+ *              dns_client_commit（沿用模块默认值的一次查询）
  *
  * 2026-11-27 从单文件程序拆出。拆分只动了链接属性与文件位置：函数体逐行沿用
  * 2026-11-23 入库的那份（原始素材 D:\6. DNS协议与请求\code\dns.c）。
  * 2026-11-28 起按 README 待办的顺序逐条修：先是解析的接口与游标（加 len 形参、
  * 全程核对边界、压缩指针要求回退），2026-11-29 是 TTL 的 4 字节读取、`type` 的
- * `ntohs` 与"库不再写 stdout"。未修的条目仍原样留在 README 第 8 节。
+ * `ntohs` 与"库不再写 stdout"，2026-11-30 是接收超时与可指定的目标地址。
+ * 未修的条目仍原样留在 README 第 8 节。
  *
  * 为什么结构体是可见的、不做成不透明句柄：报文是按字段直接写内存的，
  * 调用方必须先有一块可写的 struct dns_header / struct dns_question。
@@ -157,21 +159,70 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
  * 用错那个数字。count 必须正好是 dns_parse_response 的返回值。 */
 void dns_items_free(struct dns_item *items, int count);
 
-/* 向 DNS_SERVER_IP:DNS_SERVER_PORT 发一次 A 记录查询，收到应答后交给
- * dns_parse_response，并把解析结果交给调用方。
+/* 查询的返回值在"字节数 / 负数"之外多了一种结果：超时。它单独占一个码，
+ * 因为"对端一直不回"和"对端回了一份坏报文"要分开处置——前者可以换服务器或
+ * 重试，后者重试多少次都是同一个结果。负值沿用一个固定常量而不是 errno，
+ * 是因为 errno 随时会被下一个库调用覆盖（POSIX errno(3p)：任何函数都可能改它），
+ * 调用方没法拿着它穿过几次函数调用。
  *
- * items 与 count 是出参，两个都可以传 NULL（表示不关心那一项）：
+ * 取值 -2：-1 已经是"其余一切失败"（参数、socket、地址格式、recvfrom 的其它
+ * 错误），两者都小于 0，旧的 `if (ret < 0)` 判断不受影响。 */
+#define DNS_ERR_TIMEOUT		(-2)
+
+/* 向 server_ip:port 发一次 A 记录查询，最多等 timeout_ms 毫秒的应答。
+ *
+ * 五个"怎么连"的要素都在形参里：查哪个域名、发给谁、发到哪个端口、等多久。
+ * 2026-11-30 之前这一层把服务器地址与端口写成编译期常量（README 第 8 节
+ * 第 7、10 条），于是"超时"这条路径连测都没法测——断言需要把包发到一个
+ * 已知不会有人应答的地方，而目标地址改不了。
+ *
+ * timeout_ms 的语义：
+ *   - 大于 0：用 setsockopt(SO_RCVTIMEO) 把上限交给内核。到点时 recvfrom
+ *     返回 -1、errno 为 EAGAIN 或 EWOULDBLOCK（POSIX recvfrom(3p)），
+ *     本函数把它翻成 DNS_ERR_TIMEOUT；
+ *   - 小于等于 0：不设上限，退回"一直阻塞到有包或出错"的旧行为
+ *     （POSIX setsockopt(2)：timeval 两个成员都为 0 表示不设超时），
+ *     调用方自己负责保证对端会回包。
+ *
+ * 为什么用 SO_RCVTIMEO 而不是 poll + recvfrom：poll 那套要自己算剩余时间，
+ * 每被信号打断一次（EINTR）就得重新计算，而"剩余时间"必须用单调时钟算，
+ * 用墙钟会随系统时间调整跳变；SO_RCVTIMEO 把这段等待放进内核的 recvfrom
+ * 内部，调用点只有一处。代价是精度受内核时钟中断粒度限制（常见 1~4 ms），
+ * 对秒级超时无所谓，对"毫秒级精确"不适用。
+ *
+ * server_ip 只接受 IPv4 点分文本，内部用 inet_pton 而不是 inet_addr：
+ * 后者把"格式不对"与 255.255.255.255 混成同一个返回值 INADDR_NONE
+ * （POSIX inet_addr(3p)），地址由调用方给出之后这个混淆会把一个拼错的字符串
+ * 变成"发给广播地址"。inet_pton 用返回值区分三种情况：1 成功、0 格式不对、
+ * -1 地址族不支持。
+ *
+ * 返回值：成功时是收到的字节数（可能为 0，见 recvfrom 的语义）；
+ * DNS_ERR_TIMEOUT 表示在 timeout_ms 内没有收到应答；-1 表示其余失败。
+ * 出错时 errno 尽量保留原值（内部 close 造成的覆盖会被还原）。
+ * items 与 count 的约定与 dns_client_commit 相同：进入时无条件清空。 */
+int dns_client_query(const char *domain, const char *server_ip,
+                     unsigned short port, int timeout_ms,
+                     struct dns_item **items, int *count);
+
+/* 用模块默认值调一次 dns_client_query：服务器 114.114.114.114、端口 53、
+ * 超时 2000 ms（这三个值定义在 src/dnsclient.c 的宏里）。
+ *
+ * items 与 count 是出参，两个都可以传 NULL（表示不关心那一项），
+ * dns_client_query 的约定相同：
  *   - 解析出 n > 0 条 A 记录：*items 指向数组、*count = n，所有权归调用方，
  *     用 dns_items_free(*items, *count) 释放；
- *   - 解析失败或应答里没有 A 记录：*items = NULL、*count = 0。
- * 进入函数时先无条件把两个出参清成上面那组初值，调用方不必预先初始化。
+ *   - 解析失败、应答里没有 A 记录、超时、网络错误：*items = NULL、*count = 0。
+ * 进入函数时先无条件把两个出参清成上面那组初值，调用方不必预先初始化；
+ * 只传其中一项时，另一项由函数自己释放，不会漏。
  *
- * 返回值是 recvfrom 的字节数（失败为 -1），不是解析出来的记录数——
- * 原始代码就是这个语义，拆分时没有改。
+ * 保留这个函数是因为驱动的命令行还没开始收这些参数——CLI 契约要和错误码
+ * 一起重新定义（README 第 8 节第 14 条），今天只把库这一层打开。
  *
- * 缺陷（第 7、10 条）：recvfrom 是阻塞调用且没有超时；服务器地址与端口是
- * 编译期常量，不能由调用方指定。
- */
+ * 返回值同 dns_client_query，包括 DNS_ERR_TIMEOUT。
+ *
+ * 缺陷（第 8 节第 10 条，已修一半）：库不再把地址写死，但驱动仍然只能查
+ * 默认服务器；`inet_addr` 换成 `inet_pton` 的那一半已经修了。
+ * 缺陷（第 8 节第 7 条，2026-11-30 关闭）：不再永久阻塞。 */
 int dns_client_commit(const char *domain, struct dns_item **items, int *count);
 
 #endif /* DNSCLIENT_H */
