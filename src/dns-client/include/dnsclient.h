@@ -199,6 +199,13 @@ void dns_items_free(struct dns_item *items, int count);
  * 返回值：成功时是收到的字节数（可能为 0，见 recvfrom 的语义）；
  * DNS_ERR_TIMEOUT 表示在 timeout_ms 内没有收到应答；-1 表示其余失败。
  * 出错时 errno 尽量保留原值（内部 close 造成的覆盖会被还原）。
+ *
+ * 缺陷（README 第 8 节第 16 条）：收到的数据报不与请求配对——事务 ID
+ * （RFC 1035 §4.1.1：由发起查询的一方选取，应答原样带回，供请求方把应答配上
+ * 查询）与问题段里的 QNAME 都没有比对，到达这条 socket 的第一个数据报就被
+ * 当成本次查询的结果。每次查询新建 socket + 临时端口 + connect 的过滤把风险
+ * 压得很低，但"同一台服务器晚到的旧应答"仍能漏过。
+ *
  * items 与 count 的约定与 dns_client_commit 相同：进入时无条件清空。 */
 int dns_client_query(const char *domain, const char *server_ip,
                      unsigned short port, int timeout_ms,

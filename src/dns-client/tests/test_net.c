@@ -1,12 +1,17 @@
 /*
- * test_net.c —— 连接管理这一层的离线用例（2026-11-30）
+ * test_net.c —— 连接管理与完整往返的离线用例（2026-11-30，2026-12-01 加假服务器）
  *
- * 2026-11-30 给 dns_client_query 加了两个形参（目标地址、超时），这一层第一次
- * 有了不依赖外网的断言方式：断言需要的对端不必是真正的 DNS 服务器，只要是一个
- * "不会应答的 UDP 端口"——本机回环上 bind 一个 socket 然后不理它即可。服务器
- * 今天回什么不是断言的输入，这一点与 test_response.c 的固定字节是同一个原则。
+ * 这一层要断言的东西全都可以在本机造出来，不需要外网，也不需要真正的 DNS
+ * 服务器。对端有两种扮演方式：
  *
- * 这批用例钉住四件事：
+ *   不回包的：bind 一个回环 UDP socket 之后不理它。内核照样把数据报排进它的
+ *             接收队列、不回 ICMP，发送方就卡在 recvfrom 上——这是"服务器不
+ *             回包"这个场景，用来断言超时；
+ *   会回包的：同一个 socket，fork 一个子进程替它收请求、按固定字节回应答
+ *             （2026-12-01 加）。这是"查询→应答→解析"的完整往返，用来断言
+ *             解析结果、返回值是收到的字节数、以及 NXDOMAIN 不算失败。
+ *
+ * 2026-11-30 那批（沉默对端、无人监听、参数契约）钉住四件事：
  *   1. 沉默的对端让查询以 DNS_ERR_TIMEOUT 结束，而且确实等满了设定的上限
  *      （短于上限说明没设 SO_RCVTIMEO，长于上限说明超时没生效）；
  *   2. 请求报文真的发出去了：对着对端收到的那条数据报逐字节断言，
@@ -17,8 +22,19 @@
  *   4. 参数与出参的契约：地址串非法、指针为 NULL 时返回 -1，函数入口无条件
  *      清空两个出参（调用前故意把它们写成非初值）。
  *
- * 仍然测不了的：真正收到一份应答并解析出来——那要有会回包的假服务器，
- * 排在 2026-12-01。
+ * 2026-12-01 那批（假服务器）钉住另外三件事：
+ *   5. 收到应答之后的返回值与出参：返回值是**收到的字节数**（不是 0、也不是
+ *      记录条数），出参里是解析出来的域名、地址、TTL——TTL 用 604800 秒，
+ *      所以"只读低 2 字节"会得 14976、"只读高 2 字节"会得 9，三种读法互不
+ *      相同，这条断言能区分它们；
+ *   6. ANCOUNT=0（NXDOMAIN）走完整条链路时返回收到的字节数、出参为"没有
+ *      记录"，而不是 -1——"服务器说有、但是零条"与"报文坏了"必须分开；
+ *   7. timeout_ms <= 0（不设上限）不会把一次有应答的查询判成超时。这条只有
+ *      在"对端会回包"时才有意义：没有应答时，"不设上限"与"上限特别长"在外部
+ *      观察上无法区分。
+ *
+ * 仍然测不了的：真实服务器。它回什么不是断言的输入——所有应答字节都是本文件
+ * 里的常量，手工按 RFC 1035 §4.1 编码，与 testdata/ 那八份同源。
  *
  * 全部用例只碰 127.0.0.1，不需要外网，也不需要 root（绑的是临时端口）。
  *
@@ -34,6 +50,9 @@
 #include <time.h>
 
 #include <sys/socket.h>
+#include <sys/types.h>
+#include <sys/time.h>
+#include <sys/wait.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
@@ -55,6 +74,18 @@ static void expect_int(const char *name, int got, int want) {
 	if (got != want) {
 		char buf[96];
 		(void)snprintf(buf, sizeof(buf), "得到 %d，期望 %d", got, want);
+		fail(name, buf);
+		return;
+	}
+	pass(name);
+}
+
+static void expect_str(const char *name, const char *got, const char *want) {
+	g_checks++;
+	if (got == NULL || strcmp(got, want) != 0) {
+		char buf[256];
+		(void)snprintf(buf, sizeof(buf), "得到 \"%s\"，期望 \"%s\"",
+		               (got == NULL) ? "(NULL)" : got, want);
 		fail(name, buf);
 		return;
 	}
@@ -89,10 +120,13 @@ static long ms_between(const struct timespec *a, const struct timespec *b) {
 	return sec * 1000L + nsec / 1000000L;
 }
 
-/* 在回环上 bind 一个 UDP socket 并返回它，端口写进 *port。
- * 这个 socket 之后既不读也不写——对发送方来说它就是一个"收下了包、
- * 但永远不回"的对端。内核照样会把数据报排进它的接收队列，不会回 ICMP。 */
-static int make_silent_peer(unsigned short *port) {
+/* 在回环上 bind 一个 UDP socket 并把端口写进 *port 返回。端口取 0，让内核挑
+ * 一个空闲的临时端口——固定端口会和别的用例、别的进程撞车，撞车时的报错
+ * （EADDRINUSE）看起来像"功能坏了"。
+ *
+ * 这个 socket 之后怎么用由调用方决定：不读就是沉默对端，交给子进程读就是
+ * 假服务器。 */
+static int bind_loopback_udp(unsigned short *port) {
 	struct sockaddr_in addr;
 	socklen_t len = (socklen_t)sizeof(addr);
 	int fd;
@@ -102,7 +136,7 @@ static int make_silent_peer(unsigned short *port) {
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sin_family = AF_INET;
-	addr.sin_port = 0;					/* 0：让内核挑一个空闲端口 */
+	addr.sin_port = 0;
 	addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
 	if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
@@ -117,6 +151,142 @@ static int make_silent_peer(unsigned short *port) {
 
 	*port = ntohs(addr.sin_port);
 	return fd;
+}
+
+/* 假服务器这一侧（运行在子进程里）看到的东西。用定长结构体走管道，而不是
+ * 让子进程往 stdout 打一行字再由父进程解析——断言的对象应该是数值本身，
+ * 拼串与解串各自都会出错，而这两处错和被测的库没有任何关系。 */
+struct peer_report {
+	int got;				/* 收到的请求字节数；-1 表示 recvfrom 没成功 */
+	int sent;				/* sendto 的返回值；-1 表示没发出去 */
+	unsigned short req_id;	/* 请求开头那 2 字节（事务 ID，网络序原样） */
+	int exit_ok;			/* 子进程是否以 0 退出；-1 表示没等到 */
+};
+
+/* 子进程：收一条请求，把应答发回去，把记录写进管道，然后 _exit。
+ *
+ * 两件事值得单说：
+ *
+ *   1. 应答的第 0、1 字节被改成请求里的 ID。RFC 1035 §4.1.1 规定 ID 由
+ *      "发起查询的一方"选取，应答原样带回，请求方靠它把应答配上查询。
+ *      回一份 ID 不对的应答不是"更严格的测试"，而是模拟另一件事（伪造或
+ *      过期应答）；今天要测的是正常往返，所以这里必须照协议做。
+ *   2. 子进程自己也设接收上限（3 秒）。父进程那边万一因为用例写错而根本没
+ *      发请求过来，这条 recvfrom 就会永远等下去，而 fork 出来的子进程不在
+ *      任何超时机制里——那会让 make test 卡死而不是失败。
+ *
+ * 用 _exit 而不是 exit：子进程是从 fork 出来的，它继承了父进程的 stdio 缓冲
+ * 与（在 sanitize 构建下）内存检查器的退出钩子，走 exit 会把这些状态刷一遍，
+ * 影响父进程那一侧的判断；_exit 只关文件描述符并结束进程。 */
+static void serve_once(int fd, const unsigned char *answer, size_t alen, int wfd) {
+
+	struct peer_report rep = { -1, -1, 0, 0 };
+	unsigned char req[512];
+	unsigned char out[512];
+	struct sockaddr_in from;
+	socklen_t fromlen = (socklen_t)sizeof(from);
+	struct timeval tv;
+	ssize_t n;
+
+	tv.tv_sec = 3;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, (socklen_t)sizeof(tv));
+
+	n = recvfrom(fd, req, sizeof(req), 0, (struct sockaddr *)&from, &fromlen);
+
+	if (n > 0) {
+		rep.got = (int)n;
+
+		if (alen > sizeof(out)) alen = sizeof(out);
+		memcpy(out, answer, alen);
+
+		if (n >= 2) {
+			memcpy(&rep.req_id, req, 2);
+			memcpy(out, req, 2);		/* 应答带回请求的 ID */
+		}
+
+		rep.sent = (int)sendto(fd, out, alen, 0,
+		                       (struct sockaddr *)&from, fromlen);
+	}
+
+	/* 记录写不进去时以非 0 退出：父进程那边"子进程以 0 退出"这条断言会因此
+	 * 报失败，比一个 (void) 强转把错误吞掉要诚实。 */
+	if (write(wfd, &rep, sizeof(rep)) != (ssize_t)sizeof(rep)) _exit(2);
+
+	(void)close(wfd);
+	_exit(0);
+}
+
+/* 一次完整的往返：bind → fork 出假服务器 → dns_client_query 当客户端 →
+ * 读回子进程的记录 → waitpid。返回 dns_client_query 的返回值，*rep 是子进程
+ * 的记录（子进程没起来时 *rep 保持初值，调用方的断言会因此失败而不是"静静
+ * 通过"）。
+ *
+ * 父进程 fork 之后立刻关掉自己那份 socket：端口由子进程持有，父进程留着它
+ * 只会让"什么时候端口被释放"多一个影响着。 */
+static int ask(const unsigned char *answer, size_t alen, int timeout_ms,
+               struct dns_item **items, int *count, struct peer_report *rep) {
+
+	unsigned short port = 0;
+	int fd, fds[2];
+	pid_t pid;
+	int rc, st = 0;
+	size_t got = 0;
+
+	rep->got = -1;
+	rep->sent = -1;
+	rep->req_id = 0;
+	rep->exit_ok = -1;
+
+	fd = bind_loopback_udp(&port);
+	if (fd < 0) return -1000;
+
+	if (pipe(fds) < 0) {
+		(void)close(fd);
+		return -1000;
+	}
+
+	pid = fork();
+	if (pid < 0) {
+		(void)close(fd);
+		(void)close(fds[0]);
+		(void)close(fds[1]);
+		return -1000;
+	}
+
+	if (pid == 0) {
+		(void)close(fds[0]);
+		serve_once(fd, answer, alen, fds[1]);
+		_exit(0);					/* serve_once 自己 _exit，这行只是兜底 */
+	}
+
+	(void)close(fd);
+	(void)close(fds[1]);
+
+	rc = dns_client_query("example.com", "127.0.0.1", port, timeout_ms,
+	                      items, count);
+
+	/* 必须读满一条记录再断言：管道是字节流，一次 read 可能只拿到前半截，
+	 * 那样后面几条断言读到的就是未初始化的栈内容。 */
+	while (got < sizeof(*rep)) {
+		ssize_t n = read(fds[0], (char *)rep + got, sizeof(*rep) - got);
+
+		if (n <= 0) break;
+		got += (size_t)n;
+	}
+	(void)close(fds[0]);
+
+	/* 不 wait 会留下僵尸进程；而且"子进程以 0 退出"本身也是一条断言——
+	 * 它排除了"父进程的查询碰巧返回、子进程其实死在半路"这种情况。 */
+	(void)waitpid(pid, &st, 0);
+	rep->exit_ok = (WIFEXITED(st) && WEXITSTATUS(st) == 0) ? 1 : 0;
+
+	if (got != sizeof(*rep)) {
+		rep->got = -1;
+		rep->sent = -1;
+	}
+
+	return rc;
 }
 
 /* 用例一：对端收下请求但不回，查询必须在设定上限附近以超时结束。
@@ -152,7 +322,7 @@ static void test_silent_peer(void) {
 	int count = 7;						/* 同上，故意写个非 0 值 */
 	int peer, rc, saved;
 
-	peer = make_silent_peer(&port);
+	peer = bind_loopback_udp(&port);
 	expect_int("回环上 bind 一个不应答的 UDP 端口", (peer >= 0) ? 1 : 0, 1);
 	if (peer < 0) return;
 
@@ -197,7 +367,7 @@ static void test_refused(void) {
 	unsigned short port = 0;
 	int peer, rc;
 
-	peer = make_silent_peer(&port);
+	peer = bind_loopback_udp(&port);
 	expect_int("取一个稍后会被关掉的端口", (peer >= 0) ? 1 : 0, 1);
 	if (peer < 0) return;
 	(void)close(peer);
@@ -223,6 +393,158 @@ static void test_bad_target(void) {
 	           dns_client_query("example.com", NULL, 53, 100, &items, &count), -1);
 }
 
+/* 假服务器的应答，手工按 RFC 1035 §4.1 编码，对应查询 `example.com` 的 A。
+ *
+ * 字节 0、1 是占位：子进程会把请求里的 ID 抄进去。其余每个字段都是定值，
+ * 与 testdata/a-simple.bin 同一套布局，只是记录的取值换成了另外一组：
+ *
+ *   TTL = 604800（00 09 3a 80）
+ *     只读高 2 字节得 9、只读低 2 字节得 14976、按 4 字节读得 604800。
+ *     三种读法结果互不相同，所以断言 604800 能证明读的是 4 字节而不是
+ *     "恰好两种读法给出同一个数"（a-simple.bin 的 TTL=300 分不出后两种）。
+ *   地址 = 198.51.100.7（TEST-NET-2，RFC 5737）
+ *     不指向任何真实主机，看到它就说明这份应答确实来自本文件。 */
+static const unsigned char k_answer_a[45] = {
+	0x00, 0x00,							/* ID：子进程填成请求里的值 */
+	0x81, 0x80,							/* QR=1、RD=1、RA=1、RCODE=0 */
+	0x00, 0x01,							/* QDCOUNT = 1 */
+	0x00, 0x01,							/* ANCOUNT = 1 */
+	0x00, 0x00,							/* NSCOUNT = 0 */
+	0x00, 0x00,							/* ARCOUNT = 0 */
+
+	0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',	/* QNAME = example.com */
+	0x03, 'c', 'o', 'm',
+	0x00,
+	0x00, 0x01,							/* QTYPE = A */
+	0x00, 0x01,							/* QCLASS = IN */
+
+	0xC0, 0x0C,							/* NAME：压缩指针指回偏移 12 */
+	0x00, 0x01,							/* TYPE = A */
+	0x00, 0x01,							/* CLASS = IN */
+	0x00, 0x09, 0x3A, 0x80,				/* TTL = 604800 */
+	0x00, 0x04,							/* RDLENGTH = 4 */
+	0xC6, 0x33, 0x64, 0x07				/* 198.51.100.7 */
+};
+
+/* NXDOMAIN 应答：ANCOUNT=0、RCODE=3，问题段与上一条相同。29 字节。 */
+static const unsigned char k_answer_nxdomain[29] = {
+	0x00, 0x00,							/* ID：子进程填 */
+	0x81, 0x83,							/* QR=1、RD=1、RA=1、RCODE=3（NXDOMAIN） */
+	0x00, 0x01,							/* QDCOUNT = 1 */
+	0x00, 0x00,							/* ANCOUNT = 0 */
+	0x00, 0x00,							/* NSCOUNT = 0 */
+	0x00, 0x00,							/* ARCOUNT = 0 */
+
+	0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+	0x03, 'c', 'o', 'm',
+	0x00,
+	0x00, 0x01,							/* QTYPE = A */
+	0x00, 0x01							/* QCLASS = IN */
+};
+
+/* 用例四：完整往返。收到一份真应答，返回值与出参都要对。
+ *
+ * 这条用例覆盖的是"库的四层一次跑通"：构造（27 字节定值 + 2 字节 ID）→
+ * 发送 → 接收 → 解析。三层各自都有专门的用例（test_message / test_net 的
+ * 沉默对端 / test_response），但只有这里能证明它们接得上——比如 recvfrom
+ * 的返回值没有被漏传、解析用的缓冲区与接收用的缓冲区是同一块。
+ *
+ * 返回值这一项特别值得钉：头文件写的是"成功时是收到的字节数"，而 45 这个数
+ * 与"1 条记录"、"0 表示成功"都不撞车，实现如果按条数或布尔量返回，这里立刻
+ * 就报出来。 */
+static void test_fake_server(void) {
+
+	struct dns_item *items = NULL;
+	struct peer_report rep;
+	int count = 0;
+	int rc;
+
+	rc = ask(k_answer_a, sizeof(k_answer_a), 2000, &items, &count, &rep);
+
+	expect_int("假服务器：子进程收到 29 字节的请求", rep.got, 29);
+	expect_int("假服务器：子进程把 45 字节的应答发了出去",
+	           (rep.sent == (int)sizeof(k_answer_a)) ? 1 : 0, 1);
+	expect_int("假服务器：子进程以 0 退出", rep.exit_ok, 1);
+
+	expect_int("返回值是收到的字节数 45（不是条数、也不是 0）", rc, 45);
+	expect_int("解析出 1 条 A 记录", count, 1);
+
+	if (count == 1) {
+		expect_str("域名取自记录的 NAME（压缩指针指回问题段）",
+		           items[0].domain, "example.com");
+		expect_str("地址是应答里的 198.51.100.7", items[0].ip, "198.51.100.7");
+		expect_int("TTL = 604800（只读低 2 字节会得 14976、高 2 字节得 9）",
+		           (int)items[0].ttl, 604800);
+	} else {
+		/* 条数不对时仍然要问一句"出参是不是被清空了"，否则后面三条
+		 * 断言会被跳过，一次失败的用例看起来只失败了两项。 */
+		expect_int("没有记录时 *items 为 NULL", (items == NULL) ? 1 : 0, 1);
+	}
+
+	dns_items_free(items, count);
+}
+
+/* 用例五：ANCOUNT=0 的应答（NXDOMAIN）走完整条链路。
+ *
+ * 这不是错误——服务器明确回答了"这个名字没有记录"。所以返回值仍是收到的
+ * 字节数，出参是"没有记录"，而不是 -1。区别在于调用方的处置：NXDOMAIN 可以
+ * 直接告诉用户"域名不存在"，返回 -1 则会让人以为是网络或报文坏了。 */
+static void test_nxdomain(void) {
+
+	struct dns_item *items = NULL;
+	struct peer_report rep;
+	int count = 0;
+	int rc;
+
+	rc = ask(k_answer_nxdomain, sizeof(k_answer_nxdomain), 2000,
+	         &items, &count, &rep);
+
+	expect_int("NXDOMAIN：子进程收到请求并回了包",
+	           (rep.got == 29 && rep.sent == (int)sizeof(k_answer_nxdomain)) ? 1 : 0, 1);
+	expect_int("NXDOMAIN：返回值是收到的 29 字节，不是 -1", rc, 29);
+	expect_int("NXDOMAIN：*items 为 NULL", (items == NULL) ? 1 : 0, 1);
+	expect_int("NXDOMAIN：count 为 0", count, 0);
+}
+
+/* 用例六：timeout_ms <= 0 表示"不设上限"，不能把一次有应答的查询判成超时。
+ *
+ * 这条断言看着弱，但它排除的是一种具体写错法：把"算截止时间"实现成
+ * `now + timeout_ms` 之后，0 就成了"已经到期"，负数更早——于是一次完全正常的
+ * 查询会立刻返回 DNS_ERR_TIMEOUT。库现在的做法是"<= 0 就不调 setsockopt"，
+ * 而 POSIX setsockopt(2) 规定 timeval 全 0 恰好也表示不设超时，两条路都通。
+ *
+ * 唯一的风险是它真的永不返回（比如应答被内核丢掉、子进程根本没起来）。
+ * 这里用 alarm 兜底：真挂住时本进程以 SIGALRM 结束，make test 报失败，
+ * 而不是让整条命令卡在那里。10 秒远大于本机回环的一次往返。 */
+static void test_no_timeout(void) {
+
+	static const int cases[2] = { 0, -1 };
+	int i;
+
+	for (i = 0; i < 2; i++) {
+
+		struct dns_item *items = NULL;
+		struct peer_report rep;
+		int count = 0;
+		int rc;
+		char name[96];
+
+		(void)alarm(10);
+		rc = ask(k_answer_a, sizeof(k_answer_a), cases[i], &items, &count, &rep);
+		(void)alarm(0);
+
+		(void)snprintf(name, sizeof(name),
+		               "timeout_ms = %d（不设上限）：返回收到的 45 字节", cases[i]);
+		expect_int(name, rc, 45);
+
+		(void)snprintf(name, sizeof(name),
+		               "timeout_ms = %d：仍然解析出 1 条记录", cases[i]);
+		expect_int(name, count, 1);
+
+		dns_items_free(items, count);
+	}
+}
+
 int main(void) {
 
 	(void)printf("dns-client 连接管理离线用例（只碰 127.0.0.1，不需要外网）\n\n");
@@ -230,6 +552,9 @@ int main(void) {
 	test_silent_peer();
 	test_refused();
 	test_bad_target();
+	test_fake_server();
+	test_nxdomain();
+	test_no_timeout();
 
 	(void)printf("\n%d 项检查，%d 项失败\n", g_checks, g_failures);
 	return (g_failures == 0) ? 0 : 1;
