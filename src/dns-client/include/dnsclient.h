@@ -177,9 +177,10 @@ void dns_items_free(struct dns_item *items, int count);
  * 已知不会有人应答的地方，而目标地址改不了。
  *
  * timeout_ms 的语义：
- *   - 大于 0：用 setsockopt(SO_RCVTIMEO) 把上限交给内核。到点时 recvfrom
- *     返回 -1、errno 为 EAGAIN 或 EWOULDBLOCK（POSIX recvfrom(3p)），
- *     本函数把它翻成 DNS_ERR_TIMEOUT；
+ *   - 大于 0：整次查询共用这一份预算。等待被拆成若干轮 `recvfrom`，
+ *     每轮按"还剩多少"重设 `SO_RCVTIMEO`；到点时 `recvfrom` 返回 -1、
+ *     errno 为 EAGAIN 或 EWOULDBLOCK（POSIX recvfrom(3p)），本函数把它翻成
+ *     `DNS_ERR_TIMEOUT`；
  *   - 小于等于 0：不设上限，退回"一直阻塞到有包或出错"的旧行为
  *     （POSIX setsockopt(2)：timeval 两个成员都为 0 表示不设超时），
  *     调用方自己负责保证对端会回包。
@@ -196,15 +197,19 @@ void dns_items_free(struct dns_item *items, int count);
  * 变成"发给广播地址"。inet_pton 用返回值区分三种情况：1 成功、0 格式不对、
  * -1 地址族不支持。
  *
- * 返回值：成功时是收到的字节数（可能为 0，见 recvfrom 的语义）；
- * DNS_ERR_TIMEOUT 表示在 timeout_ms 内没有收到应答；-1 表示其余失败。
+ * 返回值：成功时是收到的字节数。配得上的应答至少有 12 字节（报文头定长），
+ * 更短的数据报在配对那一关就被丢掉，所以不再有"收到 0 字节"这种成功结果；
+ * DNS_ERR_TIMEOUT 表示在 timeout_ms 内没有收到配得上的应答；-1 表示其余失败。
  * 出错时 errno 尽量保留原值（内部 close 造成的覆盖会被还原）。
  *
- * 缺陷（README 第 8 节第 16 条）：收到的数据报不与请求配对——事务 ID
- * （RFC 1035 §4.1.1：由发起查询的一方选取，应答原样带回，供请求方把应答配上
- * 查询）与问题段里的 QNAME 都没有比对，到达这条 socket 的第一个数据报就被
- * 当成本次查询的结果。每次查询新建 socket + 临时端口 + connect 的过滤把风险
- * 压得很低，但"同一台服务器晚到的旧应答"仍能漏过。
+ * 收到的数据报先与请求配对，配不上就丢掉、继续等剩下的预算
+ * （第 8 节第 16 条，2026-12-02 关闭）。配对看两处：
+ *   - 前 2 字节的事务 ID 与请求相同（RFC 1035 §4.1.1：ID 由发起查询的一方
+ *     选取，应答原样带回，请求方靠它把应答配上查询）；
+ *   - 问题段第一段的 QNAME 与请求相同，比较大小写无关（RFC 1035 §2.3.3）。
+ * QDCOUNT 为 0 的应答判为不匹配：§4.1.2 要求应答复制问题段，没有问题段的
+ * 报文无法证明它是这次查询的答案。代价是不合规的错误应答会表现为超时
+ * （RCODE 本来也还没读，见第 14 条）。QTYPE / QCLASS 尚未比对。
  *
  * items 与 count 的约定与 dns_client_commit 相同：进入时无条件清空。 */
 int dns_client_query(const char *domain, const char *server_ip,

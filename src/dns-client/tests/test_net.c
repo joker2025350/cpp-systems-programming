@@ -1,15 +1,19 @@
 /*
- * test_net.c —— 连接管理与完整往返的离线用例（2026-11-30，2026-12-01 加假服务器）
+ * test_net.c —— 连接管理与完整往返的离线用例
+ *（2026-11-30 起，2026-12-01 加假服务器，2026-12-02 加配对）
  *
  * 这一层要断言的东西全都可以在本机造出来，不需要外网，也不需要真正的 DNS
- * 服务器。对端有两种扮演方式：
+ * 服务器。对端有三种扮演方式：
  *
  *   不回包的：bind 一个回环 UDP socket 之后不理它。内核照样把数据报排进它的
  *             接收队列、不回 ICMP，发送方就卡在 recvfrom 上——这是"服务器不
  *             回包"这个场景，用来断言超时；
  *   会回包的：同一个 socket，fork 一个子进程替它收请求、按固定字节回应答
  *             （2026-12-01 加）。这是"查询→应答→解析"的完整往返，用来断言
- *             解析结果、返回值是收到的字节数、以及 NXDOMAIN 不算失败。
+ *             解析结果、返回值是收到的字节数、以及 NXDOMAIN 不算失败；
+ *   会按脚本回多份的：同一个子进程按顺序发一串应答，每份可以指定"ID 用请求
+ *             里的值"还是"故意改错"（2026-12-02 加）。这是唯一能验证
+ *             "客户端丢掉配不上的数据报、继续等下一份"的手段。
  *
  * 2026-11-30 那批（沉默对端、无人监听、参数契约）钉住四件事：
  *   1. 沉默的对端让查询以 DNS_ERR_TIMEOUT 结束，而且确实等满了设定的上限
@@ -32,6 +36,13 @@
  *   7. timeout_ms <= 0（不设上限）不会把一次有应答的查询判成超时。这条只有
  *      在"对端会回包"时才有意义：没有应答时，"不设上限"与"上限特别长"在外部
  *      观察上无法区分。
+ *
+ * 2026-12-02 那批（配对）钉住三件事：
+ *   8. 先到的那份应答 ID 不对时，客户端丢掉它、继续等，最终用的是后到的那份
+ *      ——两份应答的地址与 TTL 都不同，所以"用了哪一份"是可判定的，而不是
+ *      两份内容一样时"看起来也对"；
+ *   9. 只有 ID 不对的应答时，在预算内等到超时，而不是把旧应答当结果交出去；
+ *  10. QNAME 不对的应答、以及没有问题段（QDCOUNT=0）的应答同样不算数。
  *
  * 仍然测不了的：真实服务器。它回什么不是断言的输入——所有应答字节都是本文件
  * 里的常量，手工按 RFC 1035 §4.1 编码，与 testdata/ 那八份同源。
@@ -158,35 +169,47 @@ static int bind_loopback_udp(unsigned short *port) {
  * 拼串与解串各自都会出错，而这两处错和被测的库没有任何关系。 */
 struct peer_report {
 	int got;				/* 收到的请求字节数；-1 表示 recvfrom 没成功 */
-	int sent;				/* sendto 的返回值；-1 表示没发出去 */
+	int sent;				/* 最后一次 sendto 的返回值；-1 表示没发出去 */
+	int sends;				/* 成功的 sendto 次数 */
 	unsigned short req_id;	/* 请求开头那 2 字节（事务 ID，网络序原样） */
 	int exit_ok;			/* 子进程是否以 0 退出；-1 表示没等到 */
 };
 
-/* 子进程：收一条请求，把应答发回去，把记录写进管道，然后 _exit。
+/* 一份要发回去的应答。stale 非 0 表示"故意把 ID 改错"——把请求 ID 逐位取反
+ * 写进去，模拟同一台服务器晚到的旧应答（RFC 1035 §4.1.1 的 ID 就是用来
+ * 把这种应答挑出去的）。 */
+struct answer_spec {
+	const unsigned char *bytes;
+	size_t len;
+	int stale;
+};
+
+/* 子进程：收一条请求，按 specs 的顺序把应答发回去，把记录写进管道，然后
+ * _exit。
  *
- * 两件事值得单说：
+ * 几件事值得单说：
  *
- *   1. 应答的第 0、1 字节被改成请求里的 ID。RFC 1035 §4.1.1 规定 ID 由
- *      "发起查询的一方"选取，应答原样带回，请求方靠它把应答配上查询。
- *      回一份 ID 不对的应答不是"更严格的测试"，而是模拟另一件事（伪造或
- *      过期应答）；今天要测的是正常往返，所以这里必须照协议做。
- *   2. 子进程自己也设接收上限（3 秒）。父进程那边万一因为用例写错而根本没
+ *   1. 正常的那几份应答，第 0、1 字节被改成请求里的 ID。RFC 1035 §4.1.1 规定
+ *      ID 由"发起查询的一方"选取，应答原样带回，请求方靠它把应答配上查询。
+ *   2. stale 的那份反过来：ID 逐位取反，必然对不上。两份应答的地址与 TTL 也
+ *      不同，这样"客户端用了第一份还是第二份"在出参上就可以区分。
+ *   3. 子进程自己设接收上限（3 秒）。父进程那边万一因为用例写错而根本没
  *      发请求过来，这条 recvfrom 就会永远等下去，而 fork 出来的子进程不在
  *      任何超时机制里——那会让 make test 卡死而不是失败。
  *
  * 用 _exit 而不是 exit：子进程是从 fork 出来的，它继承了父进程的 stdio 缓冲
  * 与（在 sanitize 构建下）内存检查器的退出钩子，走 exit 会把这些状态刷一遍，
  * 影响父进程那一侧的判断；_exit 只关文件描述符并结束进程。 */
-static void serve_once(int fd, const unsigned char *answer, size_t alen, int wfd) {
+static void serve_script(int fd, const struct answer_spec *specs, int nspecs, int wfd) {
 
-	struct peer_report rep = { -1, -1, 0, 0 };
+	struct peer_report rep = { -1, -1, 0, 0, 0 };
 	unsigned char req[512];
 	unsigned char out[512];
 	struct sockaddr_in from;
 	socklen_t fromlen = (socklen_t)sizeof(from);
 	struct timeval tv;
 	ssize_t n;
+	int i;
 
 	tv.tv_sec = 3;
 	tv.tv_usec = 0;
@@ -197,16 +220,28 @@ static void serve_once(int fd, const unsigned char *answer, size_t alen, int wfd
 	if (n > 0) {
 		rep.got = (int)n;
 
-		if (alen > sizeof(out)) alen = sizeof(out);
-		memcpy(out, answer, alen);
+		if (n >= 2) memcpy(&rep.req_id, req, 2);
 
-		if (n >= 2) {
-			memcpy(&rep.req_id, req, 2);
-			memcpy(out, req, 2);		/* 应答带回请求的 ID */
+		for (i = 0; i < nspecs; i++) {
+
+			size_t alen = specs[i].len;
+
+			if (alen > sizeof(out)) alen = sizeof(out);
+			memcpy(out, specs[i].bytes, alen);
+
+			if (n >= 2) {
+				if (specs[i].stale) {
+					out[0] = (unsigned char)(req[0] ^ 0xFF);
+					out[1] = (unsigned char)(req[1] ^ 0xFF);
+				} else {
+					memcpy(out, req, 2);		/* 应答带回请求的 ID */
+				}
+			}
+
+			rep.sent = (int)sendto(fd, out, alen, 0,
+			                       (struct sockaddr *)&from, fromlen);
+			if (rep.sent >= 0) rep.sends++;
 		}
-
-		rep.sent = (int)sendto(fd, out, alen, 0,
-		                       (struct sockaddr *)&from, fromlen);
 	}
 
 	/* 记录写不进去时以非 0 退出：父进程那边"子进程以 0 退出"这条断言会因此
@@ -222,10 +257,13 @@ static void serve_once(int fd, const unsigned char *answer, size_t alen, int wfd
  * 的记录（子进程没起来时 *rep 保持初值，调用方的断言会因此失败而不是"静静
  * 通过"）。
  *
+ * specs 按顺序发出去，所以"第一份不对、第二份对"这类时序可以在这个入口上
+ * 表达；只回一份时用下面的 ask 包装。
+ *
  * 父进程 fork 之后立刻关掉自己那份 socket：端口由子进程持有，父进程留着它
  * 只会让"什么时候端口被释放"多一个影响着。 */
-static int ask(const unsigned char *answer, size_t alen, int timeout_ms,
-               struct dns_item **items, int *count, struct peer_report *rep) {
+static int ask_specs(const struct answer_spec *specs, int nspecs, int timeout_ms,
+                     struct dns_item **items, int *count, struct peer_report *rep) {
 
 	unsigned short port = 0;
 	int fd, fds[2];
@@ -235,6 +273,7 @@ static int ask(const unsigned char *answer, size_t alen, int timeout_ms,
 
 	rep->got = -1;
 	rep->sent = -1;
+	rep->sends = 0;
 	rep->req_id = 0;
 	rep->exit_ok = -1;
 
@@ -256,8 +295,8 @@ static int ask(const unsigned char *answer, size_t alen, int timeout_ms,
 
 	if (pid == 0) {
 		(void)close(fds[0]);
-		serve_once(fd, answer, alen, fds[1]);
-		_exit(0);					/* serve_once 自己 _exit，这行只是兜底 */
+		serve_script(fd, specs, nspecs, fds[1]);
+		_exit(0);					/* serve_script 自己 _exit，这行只是兜底 */
 	}
 
 	(void)close(fd);
@@ -284,9 +323,23 @@ static int ask(const unsigned char *answer, size_t alen, int timeout_ms,
 	if (got != sizeof(*rep)) {
 		rep->got = -1;
 		rep->sent = -1;
+		rep->sends = 0;
 	}
 
 	return rc;
+}
+
+/* 只回一份应答的常见情形。 */
+static int ask(const unsigned char *answer, size_t alen, int timeout_ms,
+               struct dns_item **items, int *count, struct peer_report *rep) {
+
+	struct answer_spec spec;
+
+	spec.bytes = answer;
+	spec.len = alen;
+	spec.stale = 0;
+
+	return ask_specs(&spec, 1, timeout_ms, items, count, rep);
 }
 
 /* 用例一：对端收下请求但不回，查询必须在设定上限附近以超时结束。
@@ -442,6 +495,71 @@ static const unsigned char k_answer_nxdomain[29] = {
 	0x00, 0x01							/* QCLASS = IN */
 };
 
+/* 一份"旧应答"：除了地址与 TTL，其余与 k_answer_a 相同。子进程会把它的事务
+ * ID 改成请求 ID 的取反，于是它必然配不上本次查询。
+ *
+ * 地址取 203.0.113.9（TEST-NET-3，RFC 5737）、TTL 取 111——两条都与正确应答
+ * 不同，所以"客户端最后用的是哪一份"在出参上可以直接看出来：如果它拿了这份，
+ * 断言会打出 203.0.113.9 / 111，而不是 198.51.100.7 / 604800。 */
+static const unsigned char k_answer_stale[45] = {
+	0x00, 0x00,							/* ID：子进程填成请求 ID 的取反 */
+	0x81, 0x80,							/* QR=1、RD=1、RA=1、RCODE=0 */
+	0x00, 0x01,							/* QDCOUNT = 1 */
+	0x00, 0x01,							/* ANCOUNT = 1 */
+	0x00, 0x00,							/* NSCOUNT = 0 */
+	0x00, 0x00,							/* ARCOUNT = 0 */
+
+	0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',
+	0x03, 'c', 'o', 'm',
+	0x00,
+	0x00, 0x01,							/* QTYPE = A */
+	0x00, 0x01,							/* QCLASS = IN */
+
+	0xC0, 0x0C,							/* NAME：压缩指针指回偏移 12 */
+	0x00, 0x01,							/* TYPE = A */
+	0x00, 0x01,							/* CLASS = IN */
+	0x00, 0x00, 0x00, 0x6F,				/* TTL = 111 */
+	0x00, 0x04,							/* RDLENGTH = 4 */
+	0xCB, 0x00, 0x71, 0x09				/* 203.0.113.9 */
+};
+
+/* ID 正确、问题段却是另一个域名（example.net）的应答。长度与 k_answer_a 相同
+ * （两个域名的文本长度都是 11），只有问题段的内容不同；记录的 NAME 仍用
+ * 指针指回偏移 12，所以一旦被当成结果，解析出来的域名会是 example.net。 */
+static const unsigned char k_answer_wrong_qname[45] = {
+	0x00, 0x00,							/* ID：子进程填成请求的 ID */
+	0x81, 0x80,							/* QR=1、RD=1、RA=1、RCODE=0 */
+	0x00, 0x01,							/* QDCOUNT = 1 */
+	0x00, 0x01,							/* ANCOUNT = 1 */
+	0x00, 0x00,							/* NSCOUNT = 0 */
+	0x00, 0x00,							/* ARCOUNT = 0 */
+
+	0x07, 'e', 'x', 'a', 'm', 'p', 'l', 'e',	/* QNAME = example.net */
+	0x03, 'n', 'e', 't',
+	0x00,
+	0x00, 0x01,							/* QTYPE = A */
+	0x00, 0x01,							/* QCLASS = IN */
+
+	0xC0, 0x0C,							/* NAME：指回问题段 */
+	0x00, 0x01,							/* TYPE = A */
+	0x00, 0x01,							/* CLASS = IN */
+	0x00, 0x09, 0x3A, 0x80,				/* TTL = 604800 */
+	0x00, 0x04,							/* RDLENGTH = 4 */
+	0xC6, 0x33, 0x64, 0x07				/* 198.51.100.7 */
+};
+
+/* 只有报文头、没有问题段也没有记录（QDCOUNT=0、ANCOUNT=0）的 12 字节应答。
+ * RFC 1035 §4.1.2 要求应答把问题段复制回去，这份报文不合规；用它来钉住
+ * "QDCOUNT 为 0 时判为不匹配，不能只凭 ID 就采纳"。 */
+static const unsigned char k_answer_no_question[12] = {
+	0x00, 0x00,							/* ID：子进程填成请求的 ID */
+	0x81, 0x80,							/* QR=1、RD=1、RA=1、RCODE=0 */
+	0x00, 0x00,							/* QDCOUNT = 0 */
+	0x00, 0x00,							/* ANCOUNT = 0 */
+	0x00, 0x00,							/* NSCOUNT = 0 */
+	0x00, 0x00							/* ARCOUNT = 0 */
+};
+
 /* 用例四：完整往返。收到一份真应答，返回值与出参都要对。
  *
  * 这条用例覆盖的是"库的四层一次跑通"：构造（27 字节定值 + 2 字节 ID）→
@@ -545,6 +663,142 @@ static void test_no_timeout(void) {
 	}
 }
 
+/* 用例七：先到一份 ID 不对的旧应答，再到他这次查询的应答。
+ *
+ * 两份应答只有地址与 TTL 不同，所以"客户端用了哪一份"是可判定的：出参里出现
+ * 198.51.100.7 / 604800 说明第一份被丢掉、第二份被采纳；出现 203.0.113.9 /
+ * 111 则说明它仍在采纳"第一个到达的数据报"。
+ *
+ * 两份在同一个子进程里连着发出。UDP 不保证顺序（RFC 768 没有为数据报规定
+ * 到达次序），但这条用例要证明的是"ID 不对的那份不会被采纳"——若内核把顺序
+ * 颠倒，客户端采纳正确的那份、把旧的留在队列里，结论不变；顺序只是把两条
+ * 路径压进一次调用。 */
+static void test_stale_then_match(void) {
+
+	struct answer_spec specs[2];
+	struct dns_item *items = NULL;
+	struct peer_report rep;
+	int count = 0;
+	int rc;
+
+	specs[0].bytes = k_answer_stale;
+	specs[0].len = sizeof(k_answer_stale);
+	specs[0].stale = 1;					/* ID 改成请求 ID 的取反 */
+
+	specs[1].bytes = k_answer_a;
+	specs[1].len = sizeof(k_answer_a);
+	specs[1].stale = 0;
+
+	rc = ask_specs(specs, 2, 2000, &items, &count, &rep);
+
+	expect_int("配对的假服务器：子进程收到 29 字节的请求", rep.got, 29);
+	expect_int("配对的假服务器：两份应答都发出去了", rep.sends, 2);
+	expect_int("ID 不对的那份被丢掉：返回值仍是 45", rc, 45);
+	expect_int("ID 不对的那份被丢掉：解析出 1 条记录", count, 1);
+
+	if (count == 1) {
+		expect_str("采纳的是第二份：地址 198.51.100.7（旧应答是 203.0.113.9）",
+		           items[0].ip, "198.51.100.7");
+		expect_int("采纳的是第二份：TTL 604800（旧应答是 111）",
+		           (int)items[0].ttl, 604800);
+	} else {
+		expect_int("没有记录时 *items 为 NULL", (items == NULL) ? 1 : 0, 1);
+	}
+
+	dns_items_free(items, count);
+}
+
+/* 用例八：只回一份 ID 不对的应答，查询必须在预算内等到超时。
+ *
+ * 这条是对"丢掉继续等"的反面断言：丢掉之后没有第二份，所以结果只能是超时，
+ * 不能是"零条记录"（那会说明它把旧应答解析了一遍）。实测等待不短于 250 ms
+ * 是为了排除"收到就返回、只是碰巧返回了 -2"——上限设 300 ms，按剩余预算
+ * 重设 SO_RCVTIMEO 会截掉不足 1 ms 的零头，所以下界留 50 ms 余量。
+ *
+ * 返回值另有一个用处：它把"丢包"和"超时"区分在时间维度上——如果客户端在
+ * 收到第一份时就返回 -1（解析失败），这条断言同样会报（-1 ≠ -2）。 */
+static void test_stale_only(void) {
+
+	struct answer_spec spec;
+	struct dns_item *items = NULL;
+	struct peer_report rep;
+	struct timespec t0, t1;
+	long elapsed;
+	int count = 0;
+	int rc;
+
+	spec.bytes = k_answer_stale;
+	spec.len = sizeof(k_answer_stale);
+	spec.stale = 1;						/* 只有这一份，而且 ID 不对 */
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	rc = ask_specs(&spec, 1, 300, &items, &count, &rep);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+
+	elapsed = ms_between(&t0, &t1);
+	(void)printf("      只有旧应答时实测等待 %ld ms（预算 300 ms）\n", elapsed);
+
+	expect_int("只有旧应答：子进程把应答发出去了", rep.sends, 1);
+	expect_int("只有旧应答：返回 DNS_ERR_TIMEOUT", rc, DNS_ERR_TIMEOUT);
+	expect_int("只有旧应答：*items 为 NULL", (items == NULL) ? 1 : 0, 1);
+	expect_int("只有旧应答：count 为 0", count, 0);
+	expect_int("只有旧应答：等满预算（≥ 250 ms）", (elapsed >= 250L) ? 1 : 0, 1);
+}
+
+/* 用例九：ID 对、问题段的 QNAME 不对。
+ *
+ * 这份应答如果被采纳，解析出来的是 example.net（记录的 NAME 用指针指回问题
+ * 段），所以"域名没被交出来"这件事同时证明了 QNAME 比对的生效——只比 ID
+ * 的实现会在这里返回 45 与 1 条记录。 */
+static void test_wrong_qname(void) {
+
+	struct dns_item *items = NULL;
+	struct peer_report rep;
+	struct timespec t0, t1;
+	long elapsed;
+	int count = 0;
+	int rc;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	rc = ask(k_answer_wrong_qname, sizeof(k_answer_wrong_qname), 300,
+	         &items, &count, &rep);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+
+	elapsed = ms_between(&t0, &t1);
+	(void)printf("      QNAME 不对时实测等待 %ld ms（预算 300 ms）\n", elapsed);
+
+	expect_int("QNAME 不对：返回 DNS_ERR_TIMEOUT", rc, DNS_ERR_TIMEOUT);
+	expect_int("QNAME 不对：count 为 0", count, 0);
+	expect_int("QNAME 不对：等满预算（≥ 250 ms）", (elapsed >= 250L) ? 1 : 0, 1);
+}
+
+/* 用例十：ID 对、但报文没有问句段（QDCOUNT=0）。
+ *
+ * RFC 1035 §4.1.2 要求应答复制问题段，没有问题段的报文无法证明它是这次查询
+ * 的答案。这条钉住"只凭 ID 就采纳"是不允许的——即便 ID 恰好对上。
+ * 只比 ID 的实现会返回 12（收到的字节数）与 0 条记录，这条用例报 -2。 */
+static void test_no_question(void) {
+
+	struct dns_item *items = NULL;
+	struct peer_report rep;
+	struct timespec t0, t1;
+	long elapsed;
+	int count = 0;
+	int rc;
+
+	clock_gettime(CLOCK_MONOTONIC, &t0);
+	rc = ask(k_answer_no_question, sizeof(k_answer_no_question), 300,
+	         &items, &count, &rep);
+	clock_gettime(CLOCK_MONOTONIC, &t1);
+
+	elapsed = ms_between(&t0, &t1);
+	(void)printf("      没有问题段时实测等待 %ld ms（预算 300 ms）\n", elapsed);
+
+	expect_int("QDCOUNT=0：返回 DNS_ERR_TIMEOUT", rc, DNS_ERR_TIMEOUT);
+	expect_int("QDCOUNT=0：count 为 0", count, 0);
+	expect_int("QDCOUNT=0：等满预算（≥ 250 ms）", (elapsed >= 250L) ? 1 : 0, 1);
+}
+
 int main(void) {
 
 	(void)printf("dns-client 连接管理离线用例（只碰 127.0.0.1，不需要外网）\n\n");
@@ -555,6 +809,10 @@ int main(void) {
 	test_fake_server();
 	test_nxdomain();
 	test_no_timeout();
+	test_stale_then_match();
+	test_stale_only();
+	test_wrong_qname();
+	test_no_question();
 
 	(void)printf("\n%d 项检查，%d 项失败\n", g_checks, g_failures);
 	return (g_failures == 0) ? 0 : 1;

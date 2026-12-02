@@ -10,7 +10,9 @@
  * 4 字节读取与 `type` 的字节序转换（第 1、2 条），同时把打印从库里搬走、
  * 把结果的释放规则收进 dns_items_free（第 6、13 条）；2026-11-30 给连接管理
  * 加了接收超时（第 7 条），并把目标地址、端口、超时提成 `dns_client_query`
- * 的形参（第 10 条的一半）。报文构造（第 9、11 条）仍未改动。
+ * 的形参（第 10 条的一半）；2026-12-02 先比对事务 ID 与问题段的 QNAME，
+ * 不匹配的数据报丢掉继续等（第 16 条），等待上限因此从"每次 recvfrom"变成
+ * "整次查询共用一份预算"。报文构造（第 9、11 条）仍未改动。
  *
  * 入库时为了零警告做过五处编译层改动（语义不变），逐条写在 README 的
  * "实现记录"里；这里不再重复。
@@ -394,6 +396,66 @@ void dns_items_free(struct dns_item *items, int count) {
 	free(items);
 }
 
+/* 这次查询还剩多少毫秒可以等。start 是等待窗口的起点（CLOCK_MONOTONIC），
+ * 返回 0 表示预算已经用完。
+ *
+ * 每收到一份不匹配的数据报都要重算一次，否则"继续等"会退化成"再等一整段
+ * 上限"：一份伪造报文就能把总等待时间翻倍，n 份就翻 n 倍。 */
+static int remaining_ms(const struct timespec *start, int budget_ms) {
+	struct timespec now;
+	long elapsed;
+
+	(void)clock_gettime(CLOCK_MONOTONIC, &now);
+	elapsed = (long)(now.tv_sec - start->tv_sec) * 1000L
+	          + (now.tv_nsec - start->tv_nsec) / 1000000L;
+
+	if (elapsed >= (long)budget_ms) return 0;
+	return budget_ms - (int)elapsed;
+}
+
+/* 一份应答是否属于这次查询（README 第 8 节第 16 条）。
+ *
+ * 两条判据，都要满足：
+ *
+ *   1. 前 2 字节与请求的 ID 相同。按字节比 `memcmp`，不经过 `ntohs`——
+ *      比较的是报文里的字段，不是主机序的数值，字节相同就是同一个 ID。
+ *      RFC 1035 §4.1.1 把 ID 的用途写成"请求方用它把应答配上查询"；
+ *      RFC 5452 §9.2 在讨论伪造抵抗力时把 ID 与问题段都列为应答必须核对的
+ *      东西。
+ *   2. 问题段里第一段的 QNAME 与请求的 QNAME 相同。域名比较按 RFC 1035
+ *      §2.3.3 是大小写无关的，所以用 `strcasecmp`；两侧都用 dns_name_read
+ *      还原成文本再比，而不是拿原始字节比——应答那侧的 QNAME 由服务器照抄，
+ *      大小写不保证与请求一致，报文形态也可能不同（压缩与否）。
+ *
+ * QDCOUNT 为 0 时判为不匹配：§4.1.2 要求应答把问题段复制回去，一份没有
+ * 问题段的报文无法证明它是这次查询的答案。代价写在 README 第 8 节第 16 条：
+ * 不合规的错误应答（例如只带 RCODE 的 REFUSED）会表现为超时，而不是被当成
+ * "零条记录"交出去。
+ *
+ * resplen 不足 12 或问题段编码非法时也返回 0，不当错误处理：坏包与"别人的
+ * 应答"在这条 socket 上一样，都是不该被采纳的数据，丢掉继续等即可。
+ *
+ * 只比 QNAME，不比 QTYPE / QCLASS：本库只会问 A / IN，而解析侧也只收 A 记录，
+ * 记在待办里。 */
+static int response_matches(const unsigned char *req, size_t reqlen,
+                            const unsigned char *resp, size_t resplen) {
+	unsigned short qdcount;
+	char want[DNS_MAX_TEXT_NAME + 1];
+	char got[DNS_MAX_TEXT_NAME + 1];
+
+	if (resplen < DNS_HEADER_SIZE) return 0;
+	if (memcmp(req, resp, 2) != 0) return 0;
+
+	/* QDCOUNT 在偏移 4（ID 2 + Flags 2，RFC 1035 §4.1.1）。 */
+	if (read_u16(resp, resplen, 4, &qdcount) < 0) return 0;
+	if (ntohs(qdcount) < 1) return 0;
+
+	if (dns_name_read(req, reqlen, DNS_HEADER_SIZE, want, sizeof(want)) < 0) return 0;
+	if (dns_name_read(resp, resplen, DNS_HEADER_SIZE, got, sizeof(got)) < 0) return 0;
+
+	return (strcasecmp(want, got) == 0) ? 1 : 0;
+}
+
 int dns_client_query(const char *domain, const char *server_ip,
                      unsigned short port, int timeout_ms,
                      struct dns_item **items, int *count) {
@@ -407,6 +469,7 @@ int dns_client_query(const char *domain, const char *server_ip,
 	char response[1024] = {0};
 	struct sockaddr_in addr;
 	socklen_t addr_len = sizeof(struct sockaddr_in);
+	struct timespec t0;
 	struct dns_item *dns_domain = NULL;
 
 	/* 出参先清成"没有结果"，后面任何一条失败路径都因此不必再管它们。 */
@@ -428,21 +491,6 @@ int dns_client_query(const char *domain, const char *server_ip,
 	sockfd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (sockfd < 0) {
 		return -1;
-	}
-
-	/* 接收超时（第 7 条）。timeout_ms <= 0 时不设：POSIX 规定 timeval 两个
-	 * 成员都为 0 表示"不设超时"，那正是这个选项的默认值，所以跳过调用
-	 * 与设成 0 等价——少一次可能失败的 setsockopt。 */
-	if (timeout_ms > 0) {
-		struct timeval tv;
-
-		tv.tv_sec = timeout_ms / 1000;
-		tv.tv_usec = (timeout_ms % 1000) * 1000;
-
-		if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
-			(void)close(sockfd);
-			return -1;
-		}
 	}
 
 	/* UDP 的 connect 不握手，只做两件事：给这个 socket 绑一个默认对端、
@@ -480,26 +528,67 @@ int dns_client_query(const char *domain, const char *server_ip,
 	/* request */
 	(void)sendto(sockfd, request, (size_t)length, 0, (struct sockaddr *)&servaddr, sizeof(struct sockaddr));
 
-	/* recvfrom：设过 SO_RCVTIMEO 之后，这一句最多阻塞 timeout_ms 毫秒。 */
-	n = (int)recvfrom(sockfd, response, sizeof(response), 0, (struct sockaddr *)&addr, &addr_len);
+	/* 等待窗口的起点。用 CLOCK_MONOTONIC 而不是 CLOCK_REALTIME：后者会随
+	 * 系统时间调整跳变，"还剩多少毫秒"可能算出负数或倒退
+	 * （POSIX clock_gettime(3p)）。 */
+	(void)clock_gettime(CLOCK_MONOTONIC, &t0);
 
-	if (n < 0) {
-		/* 超时的标志是 errno == EAGAIN 或 EWOULDBLOCK（POSIX recvfrom(3p)：
-		 * 设了 SO_RCVTIMEO 的读操作到点时以 EAGAIN 失败）。close 自身失败
-		 * 也会改 errno，所以先存下来、关完再放回去——调用方按 errno 分支时
-		 * 不该被本函数的收尾动作影响。 */
-		int saved = errno;
+	/* 等一份配得上这次查询的应答。不匹配的数据报按第 16 条丢掉、继续等
+	 * 剩下的时间——旧实现拿到第一个数据报就当作本次查询的结果，同一台
+	 * 服务器晚到的旧应答因此能冒充答案。
+	 *
+	 * 上限仍然只有一个 timeout_ms，由整次查询共用（第 7 条）：每轮按剩余
+	 * 预算重设 SO_RCVTIMEO，所以 n 份垃圾报文不会把总等待拖成 n 倍。
+	 * timeout_ms <= 0 时不设上限，退回"一直等到有配得上的应答或出错"——
+	 * 那正是这个参数的既有语义：调用方自己保证对端会回包。 */
+	for (;;) {
+		if (timeout_ms > 0) {
+			int remain = remaining_ms(&t0, timeout_ms);
+			struct timeval tv;
 
-		(void)close(sockfd);
-		errno = saved;
+			/* 预算在等之前就用完了（上一份数据报回来得太晚），按超时返回，
+			 * 而不是拿一份已经过期的预算再调一次 setsockopt。errno 设成
+			 * EAGAIN，与 recvfrom 自己超时那条路径保持一致。 */
+			if (remain <= 0) {
+				(void)close(sockfd);
+				errno = EAGAIN;
+				return DNS_ERR_TIMEOUT;
+			}
 
-		if (saved == EAGAIN || saved == EWOULDBLOCK) return DNS_ERR_TIMEOUT;
-		return -1;
+			tv.tv_sec = remain / 1000;
+			tv.tv_usec = (remain % 1000) * 1000;
+
+			if (setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) < 0) {
+				(void)close(sockfd);
+				return -1;
+			}
+		}
+
+		n = (int)recvfrom(sockfd, response, sizeof(response), 0,
+		                  (struct sockaddr *)&addr, &addr_len);
+
+		if (n < 0) {
+			/* 超时的标志是 errno == EAGAIN 或 EWOULDBLOCK（POSIX recvfrom(3p)：
+			 * 设了 SO_RCVTIMEO 的读操作到点时以 EAGAIN 失败）。close 自身失败
+			 * 也会改 errno，所以先存下来、关完再放回去——调用方按 errno 分支时
+			 * 不该被本函数的收尾动作影响。 */
+			int saved = errno;
+
+			(void)close(sockfd);
+			errno = saved;
+
+			if (saved == EAGAIN || saved == EWOULDBLOCK) return DNS_ERR_TIMEOUT;
+			return -1;
+		}
+
+		if (response_matches((const unsigned char *)request, (size_t)length,
+		                     (const unsigned char *)response, (size_t)n)) {
+			break;
+		}
 	}
 
-	/* 只有真收到字节才交给解析。n == 0（合法的零长度数据报）时照样交给
-	 * 解析：长度 0 会在 dns_parse_response 的第一道检查（len < 12）被拒，
-	 * 比在这里另开一个分支更省事，也不会漏掉"收到 0 字节"这个事实。 */
+	/* 走到这里的字节已经配上了这次查询。解析失败（-1）与"没有 A 记录"（0）
+	 * 仍然由调用方从出参看出来，这里不额外分支。 */
 	{
 		int parsed = dns_parse_response(response, (size_t)n, &dns_domain);
 
