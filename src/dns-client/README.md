@@ -10,12 +10,13 @@
 11-29 动 TTL 的字段宽度、`type` 的字节序转换与"库不写 stdout"，11-30 给连接管理
 加了接收超时，并把目标地址、端口、超时提成 `dns_client_query` 的形参，12-01 补
 一个会回包的假服务器——用例第一次把"构造 → 发送 → 接收 → 解析"整条链路跑通；
-12-02 让客户端比对应答与请求（事务 ID + QNAME），配不上的数据报丢掉再等。
+12-02 让客户端比对应答与请求（事务 ID + QNAME），配不上的数据报丢掉再等；
+12-03 把事务 ID 的取值从 `srandom(time(NULL))` + `random()` 换成 `getrandom(2)`。
 
 当前状态一句话：报文构造、应答解析、连接管理与完整往返各有一批离线断言钉住了
-字节与行为（22 + 38 + 49 项），解析结果（域名、地址、TTL）只填结构体、由驱动
-格式化；第 8 节列的 16 条里已修 8 条（第 1、2、4、5、6、7、13、16 条），第 10
-条修了一半（库不再写死服务器，驱动还只查默认值），其余 7 条原样。
+字节与行为（24 + 38 + 49 项），解析结果（域名、地址、TTL）只填结构体、由驱动
+格式化；第 8 节列的 16 条里已修 9 条（第 1、2、3、4、5、6、7、13、16 条），第 10
+条修了一半（库不再写死服务器，驱动还只查默认值），其余 6 条原样。
 
 ## 目录结构
 
@@ -36,7 +37,7 @@ src/dns-client/
 │   ├── truncated-rdata.bin   46  截在 RDATA 里，只剩 2 字节
 │   └── bad-pointer.bin       28  NAME 压缩指针指向自己
 └── tests/
-    ├── test_message.c    22 项：报文构造的逐字节断言（链接 libdnsclient.a）
+    ├── test_message.c    24 项：报文构造的逐字节断言 + 事务 ID 不是常量序列（链接 libdnsclient.a）
     ├── test_response.c   38 项：解析固定应答（含 TTL）、拒绝坏报文
     ├── test_net.c        49 项：连接管理与完整往返（沉默对端、无人监听、
     │                      参数契约、fork 出来的假服务器按固定字节回应答，
@@ -55,7 +56,7 @@ src/dns-client/
 
 | 函数 | 作用 | 返回 |
 |---|---|---|
-| `dns_create_header` | 填 12 字节报文头：ID 取 `random()`，Flags = `htons(0x0100)`（只置 RD），QDCOUNT = 1 | 0 / -1（参数为 NULL） |
+| `dns_create_header` | 填 12 字节报文头：ID 取 2 字节不可预测值（`getrandom(2)`，失败退到 `/dev/urandom`），Flags = `htons(0x0100)`（只置 RD），QDCOUNT = 1 | 0 / -1（参数为 NULL 或取不到随机数） |
 | `dns_create_question` | 把点分域名编码成 QNAME，填 qtype = 1(A)、qclass = 1(IN) | 0 / -1（NULL）/ -2（分配失败） |
 | `dns_build_request` | header → QNAME → QTYPE → QCLASS 顺序写入 `request` | **写入的字节数** / -1 |
 | `dns_parse_response` | 解析应答，把 A 记录（域名、地址、TTL）收进 `struct dns_item` 数组；不写 stdout | 记录条数（可为 0）/ -1（参数、报文或分配失败） |
@@ -119,6 +120,18 @@ REFUSED 之类）会表现为超时而不是"零条记录"；RCODE 本来也还�
 n 倍。2026-12-02 之前 `timeout_ms` 是"单次 `recvfrom` 的上限"，语义在这里变了，
 用同一份预算才符合"整次查询最多等这么久"的直觉。
 
+**事务 ID 的来源**（2026-12-03，第 8 节第 3 条）。配对只在"ID 难猜"时才有意义：
+一份能猜出来的 ID 让伪造应答的门槛从 16 位降到"猜时间"。所以取值分两级——
+`getrandom(2)`（Linux 3.17+，glibc 从 2.25 起在 `<sys/random.h>` 里声明），
+`flags` 传 0 表示"熵池未初始化就阻塞"；它不可用（`ENOSYS`、被 seccomp 拦下）时
+退到 `/dev/urandom` 读 2 字节。两条路都失败，`dns_create_header` 返回 -1：
+拿不到不可预测的 ID 就不该把查询发出去。
+
+RFC 5452 §9.2 还要求**源端口**不可预测。这一半不在本层手里：内核在 `connect` /
+`sendto` 时从 `net.ipv4.ip_local_port_range` 里挑端口，Linux 的选择对调用方不可
+预测（`bind` 到 0 端口时由内核分配）。本模块能保证的只有"每次查询都新建
+socket、不 `bind` 固定端口"，其余交给内核；`SO_REUSEADDR` 之类的选项也没有开。
+
 `dns_parse_response` 的第二个形参是**实际收到的字节数**，直接把 `recvfrom` 的
 返回值传进去即可（两者类型都是能装下字节数的整型，这里统一用 `size_t`）。
 2026-11-28 之前它没有这个形参，只能按报文内部自称的长度推进指针——见第 8 节
@@ -167,7 +180,7 @@ cd src/dns-client
 make              # bin/libdnsclient.a + bin/dns-client
 make lib          # 只建静态库
 make cli          # 只建命令行工具（链接 libdnsclient.a）
-make test         # 22 项报文构造 + 38 项应答解析 + 49 项连接与往返（都离线，链接 libdnsclient.a）
+make test         # 24 项报文构造 + 38 项应答解析 + 49 项连接与往返（都离线，链接 libdnsclient.a）
 make check        # 3 项命令行行为检查
 make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
 make bench        # 打印"暂无可量的吞吐"后正常退出
@@ -185,10 +198,16 @@ make clean
 `dns_client_query` 的便捷包装 `dns_client_commit`；要用别的服务器得调
 `dns_client_query`，而驱动还没有收这些参数的命令行选项——那是待办之一。
 
-`-D_DEFAULT_SOURCE` 必须跟 `-D_POSIX_C_SOURCE=200809L` 一起给：`random` / `srandom` /
-`bzero` 是 BSD/SVID 遗留接口，glibc 把它们藏在 `__USE_MISC` 之后，而只开
-`_POSIX_C_SOURCE` 时 `__USE_MISC` 是关的。原始代码没给这两个宏，靠隐式声明编过去——
-按 C11 6.5.2.2p6 隐式函数声明在 C99 之后已被移除，这里已经补上。
+特征宏只给 `-D_POSIX_C_SOURCE=200809L`。`-std=c11` 定义 `__STRICT_ANSI__`，glibc 的
+默认扩展因此是关的；不给这个宏，`strdup`、`clock_gettime`、`inet_pton` 会变成
+隐式声明——按 C11 6.5.2.2p6 隐式函数声明在 C99 之后已被移除，返回类型不是 `int`
+时行为未定义。原始代码一处宏都没给，正是靠隐式声明编过去的。
+
+2026-12-03 之前这里还要求 `-D_DEFAULT_SOURCE`，因为 `random` / `srandom` 属于
+BSD/SVID 遗留接口，glibc 把它们藏在 `__USE_MISC` 之后。第 3 条修掉之后库里
+不再引用它们（`nm -u bin/libdnsclient.a` 的未定义符号里没有 `random` /
+`srandom` / `time`），这个宏一并去掉。去掉之后单独编过一遍：只给
+`_POSIX_C_SOURCE` 时 `src/dnsclient.c` 与 `src/main.c` 都是 0 警告。
 
 `test` 与 `check` 的分工：`test` 是库的单元用例（进程内，不碰网络）；
 `check` 是命令行这个交付物的端到端行为。入库阶段两者混在一个 `smoke.sh` 里，
@@ -197,7 +216,7 @@ make clean
 ## 测试与验证
 
 环境：内网 Ubuntu 22.04.5（`192.168.31.192`，内核 `6.8.0-149-generic`），
-gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-12-02 测；11-27 至 11-29 的
+gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-12-03 测；11-27 至 11-29 的
 数字是在 WSL2 里的同版本 gcc 上测的（原因见下）。
 
 > 换环境的原因如实记一笔：此前一直用的内网 Ubuntu 是 `192.168.31.192`，
@@ -214,16 +233,20 @@ gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-12-02 测；11-27 至 11-2
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（再加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`） |
-| `make test` | **22 + 38 + 49 项**，0 失败（默认构建与加严构建各跑一次；`test_net` 另重复 20 次全过） |
+| `make test` | **24 + 38 + 49 项**，0 失败（默认构建与加严构建各跑一次；`test_net` 另重复 20 次全过） |
 | `make check` | **3 项**，0 失败 |
-| `make sanitize` | 0 条警告，22 + 38 + 49 + 3 项全过，无 ASan/UBSan/LSan 报告 |
+| `make sanitize` | 0 条警告，24 + 38 + 49 + 3 项全过，无 ASan/UBSan/LSan 报告 |
 | 整仓 `SKIP=mysql-client` | 构建 0 警告；test / check / sanitize / bench 全过（dns-client 之外 8 个模块的数字见各自 README） |
 | 完整往返 | 回环上 fork 出假服务器：请求 29 字节、应答 45 字节；返回值 45，解析出 `example.com` → `198.51.100.7`、TTL 604800 |
 | 配对 | 先发一份 ID 取反、地址 `203.0.113.9`、TTL 111 的旧应答，再发正确的那份：返回值 45，出参仍是 `198.51.100.7` / 604800，旧的被丢掉 |
 | 真实查询 | `www.baidu.com` → `153.3.238.28` / `153.3.238.127` 两条 A、TTL 35 秒，与 `dig @114.114.114.114 +noall +answer` 的两条逐字段一致 |
 | 沉默对端 | 改动前：3 秒仍未返回，被 `timeout 3` 杀掉（退出码 124）；改动后：2023 ms 返回 `DNS_ERR_TIMEOUT`，`errno` 11（`EAGAIN`） |
+| 事务 ID 的分布 | 512 次取样得到 509 / 510 / 511 个不同值（三次），理论期望 510.0；旧实现同样 512 次只有 **1** 个 |
+| 事务 ID 的来路 | `strace -e trace=getrandom` 里有 `getrandom(buf, 2, 0) = 2`（另有两条 8 字节、`GRND_NONBLOCK` 的是 glibc 自己的） |
+| `/dev/urandom` 兜底 | `LD_PRELOAD` 一个让 `getrandom` 返回 `ENOSYS` 的桩之后：512 次取样打开 `/dev/urandom` 512 次，不同值 511 个 |
+| 库不碰可预测源 | `nm -u bin/libdnsclient.a` 的未定义符号里没有 `random` / `srandom` / `time`（有 `getrandom` / `open` / `read`） |
 
-### 报文构造的 22 项
+### 报文构造的 24 项
 
 - 报文头：`Flags` 的 RD 位（比较前 `ntohs` 回主机序，不然就变成"在小端上断言
   0x0001"，把实现细节当契约）、QDCOUNT = 1、其余三个计数为 0；`NULL` 入参返回 -1。
@@ -233,6 +256,11 @@ gcc 11.4.0（Ubuntu 11.4.0-1ubuntu1~22.04.3），2026-12-02 测；11-27 至 11-2
 - 整条报文：返回值 32 = 12 + 16 + 4；前 12 字节与 `struct dns_header` 逐字节相同；
   QNAME 紧跟其后；尾部 4 字节为 `00 01 00 01`；返回值之后直到缓冲区末尾全是
   `memset` 过的 0（缓冲区先填 `0xA5`，所以"没写"和"写 0"能区分开）。
+- 事务 ID（2026-12-03 新增 2 项）：连续 512 次 `dns_create_header` 都返回 0；
+  这 512 个 ID 里至少有 400 个不同的值。阈值与样本数的取法写在
+  `tests/test_message.c` 的注释里：512 份从 65536 个值里抽，不同值个数的期望是
+  510.0，跌到 400 以下的概率约 `1e-19`，所以这条断言几乎不可能因为运气失败，
+  而旧实现的 512 次只有 1 个不同值，一测就报。
 
 ### 应答解析的 38 项
 
@@ -487,6 +515,47 @@ www.baidu.com.		35	IN	A	153.3.238.28
 留着这个目标是为了让根 `Makefile` 的 `make bench` 不必写模块例外。
 
 ## 实现记录
+
+### 2026-12-03 事务 ID：从 `srandom(time(NULL))` 换成 `getrandom(2)`
+
+配对（12-02）只在 ID 难猜时才有意义：一份能猜出来的 ID 让"伪造一份配得上的应答"
+从 16 位搜索降到"猜时间"。原实现两处都有问题——每次调用都用 `time(NULL)` 重置
+种子，同一秒内的两次查询得到同一个序列；`random()` 本身是线性同余，知道了输出
+就能推下一个。RFC 5452 §9.2 把"事务 ID 与源端口不可预测"列为缓存投毒的第一道防线。
+
+**取值分两级。** 先 `getrandom(2)`（Linux 3.17+，glibc 2.25 起在 `<sys/random.h>`
+里声明，glibc 2.35 上是无条件声明，不需要 `_GNU_SOURCE`）。两点实现细节：
+
+| 细节 | 理由 |
+|---|---|
+| `flags` 传 0，不用 `GRND_NONBLOCK` | 熵池尚未初始化时宁可阻塞。`GRND_NONBLOCK` 在这种情况下返回 `EAGAIN`，退到 `/dev/urandom` 也一样要等熵池——不如直接把"等"交给内核 |
+| 循环补齐，只用 `ssize_t` 返回值决定 `got` | `read` 系列的契约是"返回写入的字节数，可能少于请求量"（POSIX `read(3p)`）。这里只有 2 字节，实践中一次就够，但"一次就够"不是契约 |
+
+`getrandom` 不可用时（`ENOSYS`，或容器里被 seccomp 拦下）退到 `open("/dev/urandom")
++ read`。两条路都失败才返回 -1：**拿不到不可预测的 ID 就不发查询**，返回 0 而
+留一个可预测的 ID，等于把第 3 条重新放回去。
+
+**顺带确认了 RFC 5452 §9.2 的另一半。** 源端口不在本层手里：内核在 `connect` /
+`sendto` 时从 `net.ipv4.ip_local_port_range` 里挑，本模块能保证的只有"每次查询新建
+socket、不 `bind` 固定端口、不开 `SO_REUSEADDR`"。这一点写进"对外接口"，因为它是
+"为什么本模块不自己管端口"的依据，不是遗漏。
+
+**顺手去掉 `-D_DEFAULT_SOURCE`。** 那个宏原来的存在理由是 `random` / `srandom` /
+`bzero` 藏在 `__USE_MISC` 之后；库里不再引用它们之后宏就没有必要了。用"只给
+`_POSIX_C_SOURCE=200809L`"单独编过一遍，`src/*.c` 0 警告；`nm -u` 的未定义符号里
+`random` / `srandom` / `time` 都不见了，只剩 `getrandom` / `open` / `read`。
+
+**断言的是"退化"，不是"不可预测"。** 不可预测是对攻击者而言的性质——给定前 n 个
+ID 猜第 n+1 个的计算复杂度要高——进程内没有观察点能证明它。能离线钉住的只有旧
+实现暴露在进程内的痕迹：**这一段调用序列不是常量**。用例取 512 次样本、要求至少
+400 个不同值；正常随机源的期望是 510.0，跌到 400 以下的概率约 `1e-19`，而旧实现
+的 512 次只有 1 个不同值。另一半（取值来源）靠 `nm -u` 与 `strace` 验，不靠断言。
+
+**验证。** 512 次取样实测 509 / 510 / 511 个不同值；把 `dns_create_header` 换回旧实现
+重编同一个用例，报"512 份样本只有 1 个不同值（要求 ≥ 400）"；`LD_PRELOAD` 一个让
+`getrandom` 返回 `ENOSYS` 的桩之后，`strace` 里有 512 次 `/dev/urandom` 打开、不同值
+511 个；真实查询 `www.baidu.com` → `183.2.172.177`（CNAME 到 `www.a.shifen.com`）、
+TTL 603 秒，`strace` 里能看到 `getrandom(buf, 2, 0) = 2`。
 
 ### 2026-12-02 配对：应答必须证明自己是这次查询的答案
 
@@ -753,10 +822,14 @@ stdout"从"我记得改过"变成了一条可机械核对的结论。
    修了也没有断言能区分，因为两个函数在 16 位字段上算出的值相同——这条改的是
    语义，不是行为。"两个错互相抵消"的写法不该留：下一个改这段的人会照着它继续
    写，TTL 那行就是照抄出来的。
-3. **事务 ID 可预测。** `srandom(time(NULL))` 每次调用都重置种子，同一秒内的
+3. **事务 ID 可预测。** ~~`srandom(time(NULL))` 每次调用都重置种子，同一秒内的
    两次查询会拿到同一个 ID；`random()` 本身是可预测的线性同余序列。
    RFC 5452 §9.2 要求事务 ID 与源端口不可预测，否则缓存投毒的门槛从
-   "猜 16 位"降到"猜时间"。
+   "猜 16 位"降到"猜时间"。~~ **已修（2026-12-03）**：ID 改由 `getrandom(2)` 取
+   （2 字节，`flags` 传 0），不可用时退到 `/dev/urandom`；两条路都失败则
+   `dns_create_header` 返回 -1。验证：512 次取样 509~511 个不同值（旧实现 1 个），
+   `nm -u` 里没有 `random` / `srandom` / `time`。源端口那一半由内核分配，
+   见"对外接口"的说明。见"实现记录 2026-12-03"。
 
 **会读越界（两条都已修，2026-11-28）**
 
@@ -877,4 +950,6 @@ stdout"从"我记得改过"变成了一条可机械核对的结论。
 - [ ] 比对问题段的 QTYPE 与 QCLASS（现在只比 QNAME；本库只问 A / IN，
       解析侧也只收 A 记录，缺的是一致性检查）
 - [ ] 支持 AAAA 与 MX，处理 TC 标志与 TCP 回退
-- [ ] 事务 ID 改用 `/dev/urandom` 或 `getrandom`，并加源端口随机化说明
+- [x] 事务 ID 改用 `/dev/urandom` 或 `getrandom`，并加源端口随机化说明
+      （2026-12-03 完成，第 3 条；`getrandom` 为主、`/dev/urandom` 兜底，
+      源端口由内核分配这一点写进"对外接口"）

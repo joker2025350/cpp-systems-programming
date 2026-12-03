@@ -50,7 +50,8 @@
 struct dns_header {
 
 	unsigned short id;			/* 事务 ID。RFC 1035 §4.1.1 只要求应答原样带回；
-								 * 取值的不可预测性见 RFC 5452 §9.2 */
+								 * 2026-12-03 起由 getrandom(2) 取，取值不可预测
+								 * （RFC 5452 §9.2） */
 	unsigned short flags;
 
 	unsigned short questions;	/* QDCOUNT，本模块恒为 1 */
@@ -87,14 +88,15 @@ struct dns_item {
 	uint32_t ttl;
 };
 
-/* 把 header 填成一份 A 记录递归查询的报文头：ID 取 random()，
- * Flags = htons(DNS_FLAGS_RD)，QDCOUNT = htons(1)，其余计数为 0。
+/* 把 header 填成一份 A 记录递归查询的报文头：ID 取 2 字节不可预测值（
+ * getrandom(2)，失败退到 /dev/urandom），Flags = htons(DNS_FLAGS_RD)，
+ * QDCOUNT = htons(1)，其余计数为 0。
  *
- * 返回 0；header 为 NULL 返回 -1。
+ * 返回 0；header 为 NULL 返回 -1；**取不到随机数也返回 -1**——ID 可预测的查询
+ * 在 RFC 5452 §9.2 的意义上等于把缓存投毒的门槛降到"猜时间"，宁可不发。
  *
- * 缺陷（README 第 8 节第 3 条）：srandom(time(NULL)) 每次调用都重置种子，
- * 同一秒内的两次查询拿到同一个 ID；random() 本身是可预测的线性同余序列。
- * RFC 5452 §9.2 要求事务 ID 不可预测。 */
+ * 2026-12-03 之前 ID 是 `random()`，种子每次调用都用 `time(NULL)` 重置，
+ * 同一秒内的两次查询拿到同一个 ID（README 第 8 节第 3 条，已修）。 */
 int dns_create_header(struct dns_header *header);
 
 /* 把点分域名编码成 QNAME 写进 question，并填 qtype = htons(1)（A）、

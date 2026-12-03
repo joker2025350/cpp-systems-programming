@@ -9,7 +9,8 @@
  * 覆盖的是**当前实现的实际行为**，包括它的缺陷：
  *   - 断言 QNAME 的长度字节与 label 内容（RFC 1035 §4.1.2）；
  *   - 断言报文尾部的 QTYPE/QCLASS 为 00 01 / 00 01（A / IN）；
- *   - 断言返回值等于 12 + QNAME 长度 + 4，即写入的字节数。
+ *   - 断言返回值等于 12 + QNAME 长度 + 4，即写入的字节数；
+ *   - 断言连续 512 次取样的事务 ID 不是常量（2026-12-03，第 3 条）。
  * 没有断言的：TTL（那属于解析）、rlen 不足时的行为（第 8 节第 4 条，
  * 现在会越界写，ASan 下会直接报错，不该写成"通过"）、
  * 带结尾点的域名（长度字段与实际写入字节数不一致，另案处理）。
@@ -91,6 +92,76 @@ static void test_header(void) {
 	expect_int("ANCOUNT 为 0", (int)ntohs(h.answer), 0);
 	expect_int("NSCOUNT 为 0", (int)ntohs(h.authority), 0);
 	expect_int("ARCOUNT 为 0", (int)ntohs(h.additional), 0);
+}
+
+/* ----------------------------------------------------------------
+ * 事务 ID 的取值
+ * ---------------------------------------------------------------- */
+
+/* 样本数。512 份从 65536 个值里抽，期望的不同值个数是
+ * 65536 * (1 - (1 - 1/65536)^512) ≈ 510.0，与 512 只差 2；
+ * 阈值放到 400 是给"合法碰撞"留的余量，正常实现几乎不可能跌破。
+ *
+ * 这个数量级是为了识别"常量序列"这类失效：旧实现（每次 srandom(time(NULL))）
+ * 在同一秒内 512 次调用只会得到 1 个不同值。 */
+#define ID_SAMPLES 512
+#define ID_MIN_DISTINCT 400
+
+/* 事务 ID 必须逐次不同（README 第 8 节第 3 条，2026-12-03 关闭）。
+ *
+ * 可断言的部分只有一个：**这一段调用序列不是常量**。它是旧实现唯一暴露在
+ * 进程内的痕迹——种子每次被 time(NULL) 重置，同一秒内的 ID 完全相同。
+ *
+ * 不能断言的部分是"不可预测"。不可预测是对攻击者而言的性质：给定前 n 个 ID，
+ * 猜测第 n+1 个的计算复杂度要高。进程内没有观察点能证明它，只能靠取值来源
+ * （getrandom(2) / /dev/urandom）来保证，那是实现方式而不是输出性质。
+ * 所以这里只钉住"退化"这一半，另一半靠 `nm -u bin/libdnsclient.a` 里不再有
+ * srandom / random 这两个符号来验（README"测试与验证"一节）。
+ *
+ * 随机性带来的残余风险：正常的 16 位随机源在 512 份样本里出现"不同值少于
+ * 400 个"的概率约 1e-19，可以当作不会发生；如果将来这条用例偶发失败，
+ * 先怀疑的是取值来源退化，不是运气。 */
+static void test_header_id(void) {
+	unsigned short seen[ID_SAMPLES];
+	int distinct = 0;
+	int failed = 0;
+	int i, j;
+
+	for (i = 0; i < ID_SAMPLES; i++) {
+
+		struct dns_header h;
+		int dup = 0;
+
+		if (dns_create_header(&h) != 0) {
+			failed++;
+			continue;
+		}
+
+		for (j = 0; j < distinct; j++) {
+			if (seen[j] == h.id) { dup = 1; break; }
+		}
+		if (!dup) seen[distinct++] = h.id;
+	}
+
+	g_checks++;
+	if (failed != 0) {
+		char buf[64];
+		(void)snprintf(buf, sizeof(buf), "%d 次返回非 0", failed);
+		fail("512 次取样都成功", buf);
+	} else {
+		pass("512 次取样都成功");
+	}
+
+	g_checks++;
+	if (distinct < ID_MIN_DISTINCT) {
+		char buf[96];
+		(void)snprintf(buf, sizeof(buf),
+		               "%d 份样本只有 %d 个不同值（要求 ≥ %d）",
+		               ID_SAMPLES, distinct, ID_MIN_DISTINCT);
+		fail("事务 ID 不是常量序列", buf);
+	} else {
+		pass("事务 ID 不是常量序列");
+	}
 }
 
 /* ----------------------------------------------------------------
@@ -218,6 +289,7 @@ int main(void) {
 	(void)printf("dns-client 报文构造离线用例\n\n");
 
 	test_header();
+	test_header_id();
 	test_question();
 	test_request();
 

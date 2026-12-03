@@ -29,14 +29,15 @@ CFLAGS   ?= -std=c11 -Wall -Wextra -Wconversion -O2 -g
 # 不给这个目录就得写相对路径，两处写法迟早不一致。
 #
 # -D_POSIX_C_SOURCE=200809L：-std=c11 定义 __STRICT_ANSI__，关掉 glibc 的默认扩展，
-# 不给这个宏就看不到 strdup 这些 POSIX 声明。
+# 不给这个宏就看不到 strdup、clock_gettime、inet_pton 这些 POSIX 声明（实测：三个
+# 宏都不给时 strdup 与 clock_gettime 是隐式声明；按 C11 6.5.2.2p6 隐式声明已被移除，
+# 返回类型不是 int 时行为未定义）。
 #
-# -D_DEFAULT_SOURCE 必须一起给：random / srandom / bzero 属于 BSD/SVID 遗留接口，
-# glibc 把它们藏在 __USE_MISC 之后，而只开 _POSIX_C_SOURCE 时 __USE_MISC 是关的
-# （features.h 的规则：_POSIX_C_SOURCE 与 _DEFAULT_SOURCE 互斥，只留更严的那个）。
-# 结果是这两个函数变成隐式声明——按 C11 6.5.2.2p6 隐式声明已被移除，
-# 函数返回类型不是 int 时行为未定义。原始代码正是这么编过去的。
-CPPFLAGS += -Iinclude -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE
+# 2026-12-03 之前这里还带 -D_DEFAULT_SOURCE，理由是 random / srandom 属于 BSD/SVID
+# 遗留接口，glibc 把它们藏在 __USE_MISC 之后。第 3 条修掉之后库里不再引用它们
+# （`nm -u bin/libdnsclient.a` 里没有 srandom / random / time），这个宏一并去掉；
+# 用 "只给 _POSIX_C_SOURCE" 一组单独编过一遍，0 警告。
+CPPFLAGS += -Iinclude -D_POSIX_C_SOURCE=200809L
 
 # 变体构建通过命令行覆盖它。原因与其它模块相同：make 只比较时间戳、
 # 不比较编译选项，共用 bin/ 会留下插桩过的二进制。

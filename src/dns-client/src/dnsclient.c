@@ -12,7 +12,8 @@
  * 加了接收超时（第 7 条），并把目标地址、端口、超时提成 `dns_client_query`
  * 的形参（第 10 条的一半）；2026-12-02 先比对事务 ID 与问题段的 QNAME，
  * 不匹配的数据报丢掉继续等（第 16 条），等待上限因此从"每次 recvfrom"变成
- * "整次查询共用一份预算"。报文构造（第 9、11 条）仍未改动。
+ * "整次查询共用一份预算"；2026-12-03 事务 ID 换掉 srandom(time)+random()，
+ * 改由 getrandom(2) 取（第 3 条）。报文构造（第 9、11 条）仍未改动。
  *
  * 入库时为了零警告做过五处编译层改动（语义不变），逐条写在 README 的
  * "实现记录"里；这里不再重复。
@@ -31,7 +32,9 @@
 #include <stdlib.h>
 #include <time.h>
 #include <errno.h>
+#include <fcntl.h>		/* open / O_RDONLY：/dev/urandom 那条兜底路径 */
 
+#include <sys/random.h>		/* getrandom：<sys/types.h> 里的 ssize_t 由它带上 */
 #include <sys/socket.h>
 #include <sys/time.h>		/* struct timeval：SO_RCVTIMEO 的取值类型 */
 #include <netinet/in.h>
@@ -50,15 +53,81 @@
 #define DNS_HOST			0x01
 #define DNS_CNAME			0x05
 
+/* 取 2 字节不可预测的值填进 *out（README 第 8 节第 3 条，2026-12-03 关闭）。
+ *
+ * 2026-12-03 之前这里是 `srandom((unsigned int)time(NULL)); id = random();`：
+ * 每次调用都拿当前秒数重新播种，同一秒内的两次调用因此得到同一个序列，
+ * 报文的事务 ID 完全相同。RFC 5452 §9.2 把"事务 ID 与源端口不可预测"列为
+ * 缓存投毒的第一道防线，可预测的 ID 把需要猜的位数从 16 位降到"猜时间"。
+ *
+ * 取值来源分两级：
+ *   1. getrandom(2)：Linux 3.17 起提供，glibc 2.25 起在 <sys/random.h> 里声明
+ *      （该头文件在 glibc 2.35 上无条件声明它，不需要 _GNU_SOURCE）。flags 传 0
+ *      表示"熵池尚未初始化就阻塞"——正在初始化的系统上宁可等，也不要拿一个
+ *      可预测的 ID 把查询发出去。返回值是**写入的字节数**，可能因 EINTR 或
+ *      一次熵不足而少于请求量，所以循环补齐。
+ *   2. getrandom 不可用（ENOSYS，例如内核 < 3.17）或被 seccomp 拦下时，
+ *      退到 /dev/urandom 读 2 字节。它同样不可预测，只是多两次系统调用。
+ *
+ * 两条路都失败才返回 -1：拿不到不可预测的 ID 就不该构造报文，否则等于把
+ * 第 3 条又放回去。 */
+static int random_u16(unsigned short *out) {
+	unsigned char buf[sizeof(unsigned short)];
+	size_t got = 0;
+	ssize_t n;
+	int fd;
+
+	if (out == NULL) return -1;
+
+	while (got < sizeof(buf)) {
+		n = getrandom(buf + got, sizeof(buf) - got, 0);
+		if (n > 0) {
+			got += (size_t)n;
+			continue;
+		}
+		if (n < 0 && errno == EINTR) continue;	/* 被信号打断，接着要 */
+		break;					/* n == 0 或别的错误：换 urandom */
+	}
+
+	if (got < sizeof(buf)) {
+		got = 0;
+		fd = open("/dev/urandom", O_RDONLY);
+		if (fd < 0) return -1;
+
+		while (got < sizeof(buf)) {
+			n = read(fd, buf + got, sizeof(buf) - got);
+			if (n > 0) {
+				got += (size_t)n;
+				continue;
+			}
+			if (n < 0 && errno == EINTR) continue;
+			/* read 返回 0 表示文件结束；字符设备 /dev/urandom 不会到此，
+			 * 真到了就说明这条路也拿不到数，按失败处理。 */
+			(void)close(fd);
+			return -1;
+		}
+
+		(void)close(fd);
+	}
+
+	/* 报文里的 ID 是 16 位字段，两个字节就是它的全部内容；用 memcpy 而不是
+	 * 类型双关，避免对齐问题（C11 6.3.2.3p7）。 */
+	memcpy(out, buf, sizeof(buf));
+	return 0;
+}
+
 /* client sendto dns server */
 int dns_create_header(struct dns_header *header) {
+
+	unsigned short id;
 
 	if (header == NULL) return -1;
 	memset(header, 0, sizeof(struct dns_header));
 
-	/* random */
-	srandom((unsigned int)time(NULL));
-	header->id = (unsigned short)random();
+	/* ID 取不可预测值（第 3 条）。失败时整个报文头不成立：flags 与 QDCOUNT
+	 * 填得再对，ID 可预测的查询也不该发出去。 */
+	if (random_u16(&id) < 0) return -1;
+	header->id = id;
 
 	header->flags = htons(DNS_FLAGS_RD);
 	header->questions = htons(1);
