@@ -13,7 +13,8 @@
  * 的形参（第 10 条的一半）；2026-12-02 先比对事务 ID 与问题段的 QNAME，
  * 不匹配的数据报丢掉继续等（第 16 条），等待上限因此从"每次 recvfrom"变成
  * "整次查询共用一份预算"；2026-12-03 事务 ID 换掉 srandom(time)+random()，
- * 改由 getrandom(2) 取（第 3 条）。报文构造（第 9、11 条）仍未改动。
+ * 改由 getrandom(2) 取（第 3 条）；2026-12-04 最高位为 1 的 TTL 按
+ * RFC 2181 §8 当作 0（第 15 条）。报文构造（第 9、11 条）仍未改动。
  *
  * 入库时为了零警告做过五处编译层改动（语义不变），逐条写在 README 的
  * "实现记录"里；这里不再重复。
@@ -404,6 +405,17 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 		 * 之后：NAME | TYPE(2) | CLASS(2) | TTL(4) | RDLENGTH(2) | RDATA。 */
 		if (read_u32(msg, len, off + 4, &ttl_raw) < 0) goto bad;
 		ttl = ntohl(ttl_raw);
+
+		/* RFC 2181 §8 把 TTL 规定为"最小 0、最大 2^31 - 1 的无符号数"，发送时
+		 * 编码在 32 位字段的低 31 位，最高位固定为 0；同一节要求接收方把最高位
+		 * 为 1 的值**整个当作 0**（原文："Implementations should treat TTL
+		 * values received with the most significant bit set as if the entire
+		 * value received was zero."）。
+		 *
+		 * 不这样做的后果是一份 4 字节全 1 的 TTL 会变成 4294967295 秒（约 136
+		 * 年）——它比"这条记录早就过期"更坏：调用方拿到的是一个看起来完全合法
+		 * 的时长，没有任何迹象说明这个值本来就不可用。第 15 条，2026-12-04 修。 */
+		if ((ttl & 0x80000000U) != 0U) ttl = 0;
 
 		if (read_u16(msg, len, off + 8, &raw) < 0) goto bad;
 		datalen = (int)ntohs(raw);

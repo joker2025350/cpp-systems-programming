@@ -12,7 +12,8 @@
  * 2026-11-23 入库的那份（原始素材 D:\6. DNS协议与请求\code\dns.c）。
  * 2026-11-28 起按 README 待办的顺序逐条修：先是解析的接口与游标（加 len 形参、
  * 全程核对边界、压缩指针要求回退），2026-11-29 是 TTL 的 4 字节读取、`type` 的
- * `ntohs` 与"库不再写 stdout"，2026-11-30 是接收超时与可指定的目标地址。
+ * `ntohs` 与"库不再写 stdout"，2026-11-30 是接收超时与可指定的目标地址，
+ * 2026-12-04 是最高位为 1 的 TTL 按 RFC 2181 §8 当作 0。
  * 未修的条目仍原样留在 README 第 8 节。
  *
  * 为什么结构体是可见的、不做成不透明句柄：报文是按字段直接写内存的，
@@ -81,7 +82,12 @@ struct dns_question {
  *
  * ttl 是**这条记录自己的** TTL，单位秒，已经由解析函数从网络字节序转成主机序。
  * 2026-11-29 之前它没有落脚点：只能在解析函数里 printf 出来，既断言不了，
- * 也把库和 stdout 绑在一起（README 第 8 节第 1、13 条）。 */
+ * 也把库和 stdout 绑在一起（README 第 8 节第 1、13 条）。
+ *
+ * 取值恒在 0 .. 2147483647（2^31 - 1）之间：RFC 2181 §8 把 TTL 定义为无符号数，
+ * 发送时只占 32 位字段的低 31 位、最高位固定为 0，并要求接收方把最高位为 1 的值
+ * 整个当作 0。这条规则由 dns_parse_response 执行，调用方拿到的就是"有效 TTL"，
+ * 不必再判断（第 15 条，2026-12-04 修）。 */
 struct dns_item {
 	char *domain;
 	char *ip;
@@ -149,7 +155,9 @@ int dns_build_request(struct dns_header *header, struct dns_question *question,
  * TTL；库函数写 stdout 是接口缺陷（第 13 条），那两行现在在驱动里。
  *
  * TTL 按 RFC 1035 §4.1.3 的 4 字节字段读、`ntohl` 转成主机序，存在
- * struct dns_item.ttl 里（第 1、2 条，2026-11-29 修）。
+ * struct dns_item.ttl 里（第 1、2 条，2026-11-29 修）。最高位为 1 的值按
+ * RFC 2181 §8 整个当作 0，所以交出去的 ttl 不会超过 2^31 - 1（第 15 条，
+ * 2026-12-04 修）。
  */
 int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains);
 
