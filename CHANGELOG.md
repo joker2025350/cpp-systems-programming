@@ -12,6 +12,54 @@
 
 ---
 
+## 2026-12-05
+
+### http-client（第二阶段第 1 天，窗口首日：拆成 `httpclient.h` + `libhttpclient.a` + 薄驱动）
+
+`dns-client` 窗口在 12-04 关闭（16 条缺陷修了 10 条、第 10 条一半），今天起是
+`http-client` 窗口。按优先级 1 做第一件事，**函数体一行未改、缺陷一条未修**：
+请求字节与 11-24 入库那份逐字节相同，验证方式是回环抓包对照。
+
+- 目录从"单文件程序"变成库：`include/httpclient.h`（3 个函数 + 调用约定）、
+  `src/httpclient.c`（实现，去掉 `main`）、`src/main.c`（14 行驱动）。
+  `src/httprequest.c` 删除。三个函数从 `static` 改成外部链接，`host_to_ip` 改名
+  `http_host_to_ip`——C 只有一层全局命名空间，外部符号必须带模块前缀，
+  否则与别处的同名函数在链接期冲突，且报错点落在调用方。
+- `Makefile` 补 `lib` / `cli` / `check` / `bench`，`test` 的含义随之改变：原来
+  `make test` 跑 `tests/smoke.sh`（5 项命令行行为），现在 `test` 是库的单元用例、
+  `smoke.sh` 归 `check`。`bench` 只打印原因：可量的对象是收应答的拷贝量，
+  要等 `collect_response` 拆出来。
+- 新增 `tests/test_api.c` 3 项，全部不碰网络：三个函数的签名契约（写进显式类型的
+  函数指针里，漂移即编译错误）、`localhost` 经 `/etc/hosts` 解析成 `127.0.0.1`、
+  两次调用返回同一块静态缓冲区（第 14 条的可观测形式，`httpclient.h` 因此把
+  "不可重入"写成接口约定的一部分）。**请求字节与应答收尾仍然一条都没断言**：
+  两者都关在 `http_send_request` 内部，输入无法由用例控制；`build_request` 与
+  `collect_response` 是 12-06 的事。
+- 文档改正两处，两处都是"照格式串/照旧编号读出来"而不是对实际东西核过的：
+  ① 第 3 节把请求字节写成 `Connection: close` 之后一个 CRLF 结束头部；抓包看到的是
+  `Connection: close\r\n\r\n\r\n`——格式串 `"%s\r\n" "\r\n"` 碰上自带 `\r\n` 的
+  `CONNETION_TYPE` 宏，多一个空行。它不构成协议错误（RFC 9112 §2.2 原文要求服务器
+  "SHOULD ignore at least one empty line (CRLF) received prior to the request-line"），
+  但文档必须写实际字节。② 全文 12 处"第 9 节 / 第 10 节"整体错位一节
+  （已知局限是第 8 节、待办是第 9 节），源码注释与注释里的引用一并改。
+- 根 `README`：http-client 那一行去掉"admission state"，改写为"since 2026-12-05 a
+  library"，测试列改成 3 + 5 项；"three modules still in admission state" 改为两个
+  （`tcp-server`、`epoll-server`），布局注释同步。
+
+验证（内网 Ubuntu 22.04.5，`192.168.31.192`，内核 6.8.0-149，gcc 11.4.0，16 线程）：
+
+- 默认构建 0 警告；加严（十一个 `-W`，含 `-Wpedantic`、`-Wcast-qual`）0 警告。
+- `make test` 3 项 0 失败；`make check` 5 项 0 失败；`make sanitize` 3 + 5 全过，
+  无 ASan/UBSan 报告。
+- `nm -g --defined-only bin/libhttpclient.a` 恰好三个 `T`：`http_host_to_ip` /
+  `http_create_socket` / `http_send_request`；`nm -u` 里没有本模块自己的符号
+  （驱动链接行是 `main.o libhttpclient.a`，没有模块源码，独立可链接每构建一次验一次）。
+- 回环功能复验用 `/tmp` 里的临时副本（只把 `htons((uint16_t)80)` 改成 8080，
+  其余逐字节相同）：假服务器收到
+  `GET /doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\r\n`，
+  回 `HTTP/1.1 200 OK / Content-Length: 5`，客户端原样取回正文。
+- 整仓 `SKIP=mysql-client`：默认构建 0 警告，`make test` / `make check` 全过。
+
 ## 2026-12-04
 
 ### dns-client（第二阶段第 8 天，窗口最后一天：TTL 最高位按 RFC 2181 §8 当作 0；第 15 条关闭）

@@ -1,23 +1,35 @@
 # ============================================================
-# http-client 模块（入库态）
+# http-client 模块
 #
 # 目标：
-#   make            构建 bin/http-client
-#   make test       跑离线可判定的那一部分（见 tests/smoke.sh）
-#   make sanitize   ASan + UBSan 重新构建并跑同一套检查（产物在 bin/sanitize/）
-#   make clean      删除 bin/
+#   make            构建静态库与命令行工具（默认）
+#   make lib        只构建静态库 bin/libhttpclient.a
+#   make cli        只构建命令行工具 bin/http-client
+#   make test       构建并运行离线用例（接口与名字解析，链接 libhttpclient.a）
+#   make check      跑命令行行为检查（缺参数、退出码、输出）
+#   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
+#   make bench      暂无可量的吞吐，打印原因后正常退出
+#   make clean      删除 bin/（含全部变体）
 #
-# 与仓库里五个成型的模块相比，这里少了 lib / cli 的拆分、check / bench / tsan：
-# 源码目前还是单文件程序，报文拼接、连接建立、应答收集全在 main 所在的文件里，
-# 没有对外接口可拆。拆分与补测试属于第二阶段，见 README 第 2、10 节。
+# 2026-12-05 拆库：报文拼接、连接建立、应答收集从原来的单文件程序里搬进
+# libhttpclient.a，src/main.c 退化成薄驱动。驱动只链接静态库、不重复编译模块
+# 源码——"库能被独立链接"因此每构建一次就被验证一次。
+#
+# test 与 check 的分工：test 是库的单元用例（进程内），check 是命令行这个交付物
+# 的端到端行为。入库阶段两者混在一个 smoke.sh 里，拆库之后各归各位。
 # ============================================================
 
 CC       ?= cc
+AR       ?= ar
 
 CFLAGS   ?= -std=c11 -Wall -Wextra -Wconversion -O2 -g
 
-# 这里**没有** feature test macro，与 dns-client 不同，是实测的结果而不是偷懒：
-# 本文件只用到 select / fd_set / struct timeval（由 <sys/select.h> 提供）与
+# -Iinclude：httpclient.c 与 main.c 都用 #include "httpclient.h"，
+# 不给这个目录就得写相对路径，两处写法迟早不一致。
+CPPFLAGS += -Iinclude
+
+# 这里**没有** feature test macro，与 dns-client 不同，是 2026-11-24 实测的结果：
+# 本模块只用到 select / fd_set / struct timeval（由 <sys/select.h> 提供）与
 # gethostbyname / inet_addr / inet_ntoa（glibc 2.35 的 <netdb.h>、<arpa/inet.h>
 # 无条件声明它们，不受 __USE_MISC 控制）。三种组合在 gcc 11.4.0 上都是零警告：
 # 不给宏、只给 _POSIX_C_SOURCE=200809L、给 _DEFAULT_SOURCE。
@@ -27,21 +39,45 @@ CFLAGS   ?= -std=c11 -Wall -Wextra -Wconversion -O2 -g
 # 变体构建通过命令行覆盖它。原因与其它模块相同：make 只比较时间戳、
 # 不比较编译选项，共用 bin/ 会留下插桩过的二进制。
 OUT      ?= bin
-BIN      := $(OUT)/http-client
 
-.PHONY: all test sanitize sanitize-run clean
+LIB      := $(OUT)/libhttpclient.a
+CLI      := $(OUT)/http-client
+TESTAPI  := $(OUT)/test_api
 
-all: $(BIN)
+LIB_OBJ  := $(OUT)/httpclient.o
+CLI_OBJ  := $(OUT)/main.o
+
+.PHONY: all lib cli test check sanitize sanitize-run bench clean
+
+all: lib cli
+
+lib: $(LIB)
+
+cli: $(CLI)
 
 $(OUT):
 	@mkdir -p $(OUT)
 
-$(BIN): src/httprequest.c | $(OUT)
-	$(CC) $(CFLAGS) $(CPPFLAGS) $< -o $@
+# 模式规则：src/*.c -> $(OUT)/*.o
+$(OUT)/%.o: src/%.c | $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
-test: $(BIN)
+$(LIB): $(LIB_OBJ)
+	$(AR) rcs $@ $^
+
+# 命令行工具只链接静态库，不重复编译模块源码。
+$(CLI): $(CLI_OBJ) $(LIB)
+	$(CC) $(CFLAGS) $^ -o $@
+
+$(TESTAPI): tests/test_api.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
+
+test: $(TESTAPI)
 	@echo
-	@sh tests/smoke.sh $(BIN)
+	@$(TESTAPI)
+
+check: $(CLI)
+	@sh tests/smoke.sh $(CLI)
 
 SAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -O1
 
@@ -49,9 +85,21 @@ sanitize:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitize \
 		CFLAGS='$(CFLAGS) $(SAN_FLAGS)' sanitize-run
 
-sanitize-run: $(BIN)
-	@echo "\n--- 参数检查（ASan + UBSan）---"
-	@sh tests/smoke.sh $(BIN)
+sanitize-run: all $(TESTAPI)
+	@echo "\n--- 接口与名字解析用例（ASan + UBSan）---"
+	@$(TESTAPI)
+	@echo "\n--- 命令行行为（ASan + UBSan）---"
+	@sh tests/smoke.sh $(CLI)
+
+# 现在没有可量的东西：单次请求的墙钟时间由两段 RTT 主导（DNS 解析、TCP 握手）
+# 加上对端生成应答的时间，程序自身只有几次 memcpy 与 realloc，量出来的是网络噪声。
+# 有一处复杂度可以直接读出来——收应答是 O(n²)，因为每轮都用 strlen + strncat
+# 从头扫一遍已收的字节（README 第 6 节）。要量"追加 n 字节拷贝了多少字节"，
+# 必须先有 collect_response 这个可调用的入口，排在 12-06 之后。
+# 留这个目标是为了让根 Makefile 的 make bench 不必按模块写例外。
+bench:
+	@printf 'http-client：暂无可量的吞吐——单次请求的耗时由 RTT 主导；\n'
+	@printf '  收应答的 O(n^2) 追加要等 collect_response 拆出来之后才能量（README 第 6 节）。\n'
 
 clean:
 	rm -rf $(OUT)

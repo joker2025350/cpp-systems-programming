@@ -2,54 +2,66 @@
 
 用 TCP 直接跟 Web 服务器对话：自己拼请求行与头部、自己 `select` 等可读、自己把
 应答字节拼成一个字符串，中间不经过任何 HTTP 库。代码来自
-`D:\7. http客户端请求\code\httprequest.c`（2019 年的课程示例），本轮只做到
-"入库 + 可构建 + 可运行"，**逻辑与原始示例一致，缺陷一个没修**。
+`D:\7. http客户端请求\code\httprequest.c`（2019 年的课程示例）。
 
-当前状态一句话：**回环上能取回一份完整应答（头部与正文都对），但收尾路径一步走错
-就是段错误，已知缺陷 15 条**（第 9 节）。第二阶段按第 10 节的顺序逐日推进，
-时间窗是 2026-12-05 ~ 2026-12-12。
+2026-11-24 入库（单文件程序），2026-12-05 拆成库。当前状态一句话：
+**`httpclient.h` 暴露三个函数，`main.c` 只链接 `libhttpclient.a`；逻辑与 2019 年那份
+逐字节相同，15 条缺陷一条未修**（第 8 节）。报文级用例要等 12-06 把"拼请求"与
+"收应答"各自暴露成函数之后才写得出来。第二阶段窗口是 2026-12-05 ~ 2026-12-12，
+按第 9 节的顺序逐日推进。
 
 ## 目录结构
 
 ```
 src/http-client/
-├── Makefile                 all / test / sanitize / clean
+├── Makefile                 all / lib / cli / test / check / sanitize / bench / clean
 ├── README.md                本文件
-├── src/httprequest.c        全部实现 + main（单文件程序）
-└── tests/smoke.sh           离线可判定的 5 项检查
+├── include/httpclient.h     对外接口（3 个函数 + 调用约定）
+├── src/
+│   ├── httpclient.c         实现：域名解析、连接建立、请求与应答，不含 main
+│   └── main.c               薄驱动：看参数、调库、把应答打到 stdout
+└── tests/
+    ├── test_api.c           3 项：签名契约与名字解析（链接 libhttpclient.a）
+    └── smoke.sh             5 项：命令行行为（缺参数、退出码、无输出）
 ```
 
-少了 `include/`、`lib`、`cli`、`check`、`bench`、`tsan`，原因写在"对外接口"一节。
+没有 `tsan`：全程单连接、单描述符、单线程，没有并发可查。`bench` 目标存在但只打印
+原因——可量的对象（收应答的拷贝量）要先有 `collect_response` 这个入口，见第 6 节。
 
 ## 对外接口
 
-**没有。** 这是一个单文件程序：`host_to_ip` / `http_create_socket` /
-`http_send_request` 全部是 `static`，外部只能通过 `main` 使用它。
+三个函数，对应一次 GET 的三个阶段：名字解析 `http_host_to_ip`、连接建立
+`http_create_socket`、请求与应答 `http_send_request`。签名、失败表示、内存所有权、
+可重入性都写在 `include/httpclient.h` 的注释里，那里是唯一权威；本文件不重复一遍，
+免得两处说法漂移。
 
-这不是设计选择，是记账。第二阶段的第一个任务就是把它拆成
-`include/httpclient.h` + `libhttpclient.a` + 薄驱动，理由是**测不了**：
-"请求拼得对不对"取决于 `sprintf` 那一行的输出字节，"应答收得对不对"取决于
-`recv` 循环怎么处理 0、正数、-1 三种返回值。这两件事现在都在 `http_send_request`
-内部，中间没有任何可单独调用的函数，也没有"喂一段字节、断言我怎么处理"的入口。
-第 9 节里至少 6 条缺陷（第 1、3、4、5、11、13 条）在拆分之前只能靠真实网络
-碰运气复现——第 3、4 条我在第 5 节是用"临时副本 + 假服务器"复现的，那是验证手段，
-不是用例。
+接口只有三个，是因为拆分前它们就是那个单文件里的三个函数，这一天只做"搬进库 +
+改链接属性"，函数体一行未动。**真正缺的两个入口是 `build_request`（host +
+resource → 请求字节）与 `collect_response`（一个描述符 → 应答字节 + 长度）**，
+它们现在还在 `http_send_request` 内部：前者是一行 `sprintf`，后者是一个 `while`
+循环。没有这两个入口，"请求拼得对不对"与"应答收得对不对"都只能连真实网络碰运气，
+第 8 节里至少 6 条缺陷（第 1、3、4、5、11、13 条）因此在拆分之前写不成断言。
+12-06 做这件事。
+
+有一处只改了名字：`host_to_ip` → `http_host_to_ip`。C 只有一层全局命名空间，
+外部符号必须带模块前缀，否则与别处的同名函数在链接期冲突，而报错点会落在调用方。
 
 ## 设计要点
 
 **请求的字节形态**（RFC 9112 §3、RFC 9110 §7.2）：请求行是
 `method SP request-target SP HTTP-version CRLF`，随后若干
 `field-name ":" OWS field-value CRLF`，最后以一个空行（单独的 CRLF）结束头部。
-程序拼出来的完整请求是：
+程序拼出来的完整请求是（2026-12-05 用回环假服务器抓的原始字节，`repr` 形式）：
 
 ```
 GET <resource> HTTP/1.1\r\n
 Host: <hostname>\r\n
 Connection: close\r\n
 \r\n
+\r\n          ← 实现里多出来的一个空行
 ```
 
-两处值得说：
+三处值得说：
 
 - `Host` 在 HTTP/1.1 里是必需字段，缺了服务器应当回 400（RFC 9110 §7.2 规定
   客户端"必须"发送，服务器"必须"拒绝缺失的请求）。
@@ -57,6 +69,13 @@ Connection: close\r\n
   就成了天然的结束条件——收数据的循环不需要知道 `Content-Length`，也不需要认
   chunked 编码。这是整段代码里唯一正确的设计判断，也解释了它为什么能在回环上
   跑通：Python 的 `http.server` 正好也按 `HTTP/1.0` + 关闭连接回。
+- 最后一个空行是多出来的。格式串是 `"%s\r\n" "\r\n"`，而 `CONNETION_TYPE` 这个宏
+  自带一个 `\r\n`，于是 `close` 之后一共三个 CRLF：第一个结束字段、第二个结束头部、
+  第三个是多余的空行。它不构成协议错误——RFC 9112 §2.2 原文："In the interest of
+  robustness, a server that is expecting to receive and parse a request-line SHOULD
+  ignore at least one empty line (CRLF) received prior to the request-line."
+  这个空行正好落在"下一次请求行"的位置上，而连接随即关闭。入库时这段字节是照着
+  格式串读出来的，写成了四个 CRLF 结束；12-05 抓包对了一遍，改成上面这样。
 
 **收数据的结构**：`connect` 成功后立刻把 socket 切成 `O_NONBLOCK`，然后
 `select` 等可读 → `recv` 一次最多 4096 字节 → 追加到堆上的字符串，直到
@@ -68,15 +87,19 @@ Connection: close\r\n
 没有出现（那边是阻塞的 `recvfrom`），是本模块与它最实质的差别。
 
 **应答不解析。** 拿到的字节流原样返回，`main` 用 `printf("%s")` 打出来。状态行、
-头部字段、`Content-Length`、chunked 解码一概不处理（第 9 节第 13 条）。
+头部字段、`Content-Length`、chunked 解码一概不处理（第 8 节第 13 条）。
 
 ## 构建
 
 ```bash
 cd src/http-client
-make              # bin/http-client
-make test         # tests/smoke.sh（5 项，离线）
-make sanitize     # ASan + UBSan 重建并跑同一套检查，产物在 bin/sanitize/
+make              # 静态库 bin/libhttpclient.a + 命令行 bin/http-client
+make lib          # 只建库
+make cli          # 只建命令行（链接 libhttpclient.a，不重编模块源码）
+make test         # tests/test_api（3 项，进程内，不碰网络）
+make check        # tests/smoke.sh（5 项，命令行行为）
+make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
+make bench        # 暂无吞吐可量，打印原因
 make clean
 ```
 
@@ -87,11 +110,12 @@ make clean
 ```
 
 两个参数是主机名与 request-target（要带前导 `/`）。端口硬编码在
-`src/httprequest.c` 的 `htons((uint16_t)80)` 里，改端口要改源码重编。
+`src/httpclient.c` 的 `htons((uint16_t)80)` 里，改端口要改源码重编——这也是为什么
+回环上的功能复验用的是一个只改了这一个常量的临时副本（第 5 节）。
 
 **这里没有 feature test macro，与 dns-client 不同，是实测的结果。** 三种组合在
 gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_C_SOURCE=200809L`、
-给 `-D_DEFAULT_SOURCE`。原因是本文件真正用到的东西分两类：`select` / `fd_set` /
+给 `-D_DEFAULT_SOURCE`。原因是本模块真正用到的东西分两类：`select` / `fd_set` /
 `struct timeval` 由 `<sys/select.h>` 提供（头文件体里无条件声明），
 `gethostbyname` / `inet_addr` / `inet_ntoa` 在 glibc 的头文件里也是无条件声明的，
 不受 `__USE_MISC` 控制。dns-client 那边必须给 `-D_DEFAULT_SOURCE`，是因为它用的
@@ -104,24 +128,37 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 
 ## 测试与验证
 
-环境：内网 Ubuntu，Linux 6.8.0-149 / gcc 11.4.0。2026-11-24 测。
+环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-05
+拆库后复测的结果；11-24 入库那次只有 `make test` 的 5 项（当时是 `smoke.sh` 一套），
+其余结论相同。
 
 | 项目 | 结果 |
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（在默认三项之上再加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`，合计十一个 `-W`） |
-| `make test` | **5 项**，0 失败 |
-| `make sanitize` | 0 条警告，5 项全过，无 ASan/UBSan 报告 |
-| 真实请求（回环） | 服务端日志 `"GET /doc.txt HTTP/1.1" 200 -`；客户端拿到的 `Content-Length: 31` 与正文 31 字节一致 |
-| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` / `make check` 全过；`dns-client` 3 项与本模块 5 项都在输出里 |
+| `make test` | **3 项**，0 失败（`tests/test_api.c`，链接 `libhttpclient.a`） |
+| `make check` | **5 项**，0 失败（`tests/smoke.sh`） |
+| `make sanitize` | 0 条警告，3 + 5 项全过，无 ASan/UBSan 报告 |
+| 库的符号 | `nm -g --defined-only bin/libhttpclient.a` 只有 `http_host_to_ip` / `http_create_socket` / `http_send_request` 三个 `T`；`nm -u` 里没有本模块自己的符号 |
+| 真实请求（回环） | 临时副本把端口从 80 改成 8080（其余逐字节相同）：假服务器收到的请求是 `GET /doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\r\n`，回一份 `Content-Length: 5` 的应答，客户端原样取回 |
+| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` / `make check` 全过 |
 
-5 项检查钉的是与网络无关的事实：二进制能起、无参数时退出码非 0（实测 255）、
-无参数时无输出、**只给一个参数时同样拒绝且不碰网络**、重复调用退出码一致。
-最后多出来的那一项是 dns-client 没有的：本程序的判据是 `argc < 3`，
-"少一个参数"是它自己的边界，写错成 `argc < 2` 就会拿 `argv[2]`（空指针）去
-`sprintf`。**这 5 项不验证请求字节与应答处理**，理由见 `tests/smoke.sh` 文件头。
+**这 8 项钉住的是什么。** `test_api` 三件事：三个函数的签名契约（写进显式类型的
+函数指针里，漂移就编不过）、`localhost` 经 `/etc/hosts` 解析成 `127.0.0.1`、
+以及"两次调用共用一块静态缓冲区"（第 14 条的可观测形式）。它是本模块唯一不碰网络的
+路径：glibc 的 NSS 顺序里 files 在 dns 之前，`localhost` 不会发出查询。
+`smoke.sh` 五项钉命令行：二进制能起、无参数时退出码非 0（实测 255）、无参数时无输出、
+**只给一个参数时同样拒绝且不碰网络**、重复调用退出码一致。最后一项是 dns-client
+没有的：本程序的判据是 `argc < 3`，写错成 `argc < 2` 就会拿 `argv[2]`（空指针）
+去 `sprintf`。
 
-第 5 节的两条实测是用 `/tmp` 里的临时副本做的，仓库源码没改：
+**这 8 项钉不住的是什么。** 请求字节与应答收尾一条都没验——两件事都关在
+`http_send_request` 里面，输入没法由用例控制。上表那一行"真实请求"用的是临时副本 +
+假服务器，那是验证手段，不是用例：它不会随 `make test` 重跑，端口也改掉了。
+把两段各自暴露成函数之后（12-06），这些才会变成断言，见第 9 节。
+
+下面两条是 2026-11-24 入库时复现的，也是 `/tmp` 里的临时副本，仓库源码没改；
+文件路径与行号是当时的（那个文件 12-05 已拆成 `src/httpclient.c`）：
 
 **一、域名解析失败时直接段错误。** 把主机名换成一个不存在的域名，`gethostbyname`
 返回 NULL，`http_create_socket` 拿这个 NULL 去喂 `inet_addr`：
@@ -134,7 +171,7 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
     #3 http_send_request  src/httprequest.c:103
 ```
 
-对应第 9 节第 2 条。`inet_addr`（POSIX 对 `inet_addr` 的说明、glibc 的实现）要求
+对应第 8 节第 2 条。`inet_addr`（POSIX 对 `inet_addr` 的说明、glibc 的实现）要求
 参数是有效的以 NUL 结尾的字符串，传 NULL 是未定义行为，实际落在 `strtoul` 里解引用
 空指针。
 
@@ -149,7 +186,7 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
 ```
 
 链条是：`len == -1` → `realloc(result, strlen + (size_t)(-1) + 1)` = `realloc(result, 0)`
-→ glibc 释放并返回 NULL → `strncat(NULL, buffer, SIZE_MAX)`。对应第 9 节第 4 条，
+→ glibc 释放并返回 NULL → `strncat(NULL, buffer, SIZE_MAX)`。对应第 8 节第 4 条，
 这是全篇最严重的一处。
 
 ## 性能
@@ -164,21 +201,45 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
 一个 1 MiB 的应答按 4096 字节分块是 256 轮，累计扫描量约
 `256 × 1 MiB / 2 ≈ 128 MiB`。这个量级无关痛痒，但它是"边收边拼字符串"这种写法的
 固有代价：正确做法是维护 `(buf, len, cap)` 三元组，追加时只写 `buf + len`，
-扩容按 2 倍增长。要做这件事必须先有个"收应答"的函数，所以它排在第二阶段，
-和拆分一起做；同时才有可测的对象——喂一段固定长度的应答，量拷贝字节数。
+扩容按 2 倍增长。要做这件事必须先有个"收应答"的函数，所以它排在
+`collect_response` 拆出来之后（12-06 起）；同时才有可测的对象——喂一段固定长度的
+应答，量"追加 n 字节一共拷贝了多少字节"。`make bench` 目前只打印这段原因，
+不留空目标，也不假装量过。
 
 ## 实现记录
+
+### 2026-12-05 拆库（第二阶段第 1 天）
+
+`include/httpclient.h` + `libhttpclient.a` + 薄驱动。**函数体一行没动，缺陷一条没修**，
+请求字节与 11-24 入库那份逐字节相同（下面第 5 节有抓包对照）。
+
+| 改动 | 说明 |
+|---|---|
+| `src/httprequest.c` → `src/httpclient.c` | 只去掉 `main`，三个函数从 `static` 改成外部链接 |
+| `host_to_ip` → `http_host_to_ip` | 外部符号要带模块前缀，C 只有一层全局命名空间 |
+| 新增 `src/main.c` | 薄驱动，只链接 `libhttpclient.a`，不重编模块源码 |
+| 新增 `tests/test_api.c` | 3 项：签名契约（编译期）、`localhost` 解析、静态缓冲区复用 |
+| `Makefile` 补 `lib` / `cli` / `test` / `check` / `bench` | 原来只有 `all` / `test` / `sanitize` / `clean`，`test` 里跑的是 `smoke.sh`；现在 `test` 是库的用例，`smoke.sh` 归 `check` |
+
+顺带改正两处文档错误，两处都是"照格式串/照旧编号读出来"而不是对实际东西核过的：
+
+- 第 3 节把请求字节写成"`Connection: close` 之后一个 CRLF 结束头部"。实际字节多一个
+  空行（格式串 `"%s\r\n" "\r\n"` 碰上自带 `\r\n` 的宏）。12-05 抓包确认后改成五行，
+  并给出 RFC 9112 §2.2 的依据说明它为什么不构成协议错误。
+- 全文 12 处"第 9 节 / 第 10 节"整体错位一节：已知局限是第 8 节，待办是第 9 节。
+  这是 11-27 在 dns-client 上发现的同一类错，这回在本模块里清掉了。
+  源码注释与 Makefile 注释里的引用一并改。
 
 ### 2026-11-24 入库
 
 从课程示例搬进仓库，只做让它在零警告前提下构建所需的四处编译层改动，
-输出字节与原始示例完全相同（逐条写在 `src/httprequest.c` 的文件头）：
+输出字节与原始示例完全相同（逐条写在 `src/httpclient.c` 的文件头）：
 
 | 改动 | 原因 |
 |---|---|
 | 补 `<sys/select.h>` 与 `<stdint.h>` | 前者缺失是**编译错误**：`-std=c11` 下 `fd_set` 是未知类型、`struct timeval` 的 storage size 未知（POSIX 把 `select` / `fd_set` / `FD_*` 都声明在这个头里）；后者只为 `(uint16_t)` 显式转换 |
-| 三个函数改 `static` | 只在本文件用且无对外声明，留着外部链接会触发 `-Wmissing-prototypes` |
-| 显式转换：`htons((uint16_t)80)`、`(socklen_t)sizeof(...)`、`(size_t)BUFFER_SIZE`、`(int)recv(...)`、`strncat` 的 `(size_t)len` | `-Wconversion` / `-Wsign-conversion`。转换不改变行为，但把"`len` 可能是 -1"显式化了，见第 9 节第 4 条 |
+| 三个函数改 `static` | 只在本文件用且无对外声明，留着外部链接会触发 `-Wmissing-prototypes`。**12-05 拆库时改回外部链接**，同时补上 `-Wmissing-prototypes` 需要的唯一一处声明来源：`include/httpclient.h` |
+| 显式转换：`htons((uint16_t)80)`、`(socklen_t)sizeof(...)`、`(size_t)BUFFER_SIZE`、`(int)recv(...)`、`strncat` 的 `(size_t)len` | `-Wconversion` / `-Wsign-conversion`。转换不改变行为，但把"`len` 可能是 -1"显式化了，见第 8 节第 4 条 |
 | 请求格式串从"行尾反斜杠续行"改成"相邻字符串字面量" | 逐字节相同。继续用反斜杠时，行尾多一个空格会被悄悄拼进请求，肉眼看不出来 |
 
 刻意**没有**动的两处：
@@ -203,7 +264,7 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
    并置 `errno`），代码把 -1 当描述符继续用：`connect(-1, ...)` 得到 EBADF，
    于是"描述符耗尽"这件事被伪装成"连不上服务器"，`fcntl(-1, ...)` 同样失败、
    同样不检查。
-2. **`gethostbyname` 返回 NULL 时不终止。** `host_to_ip` 返回 NULL，
+2. **`gethostbyname` 返回 NULL 时不终止。** `http_host_to_ip` 返回 NULL，
    `http_create_socket(NULL)` 到 `inet_addr(NULL)` 解引用空指针。**已实测崩**
    （第 5 节），ASan 报在 `inet_addr` 内部。依据：`inet_addr` 的参数必须是有效的
    以 NUL 结尾的字符串。
@@ -265,9 +326,10 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
 
 第二阶段（2026-12-05 ~ 2026-12-12）按这个顺序推进，一天一条：
 
-- [ ] 拆成 `include/httpclient.h` + `libhttpclient.a` + 薄驱动（第一件）
+- [x] 拆成 `include/httpclient.h` + `libhttpclient.a` + 薄驱动（第一件，2026-12-05）
 - [ ] 把"拼请求"与"收应答"各暴露成一个函数，补固定输入的用例：
       给定 host 与 resource → 断言请求字节；给定一段应答字节 → 断言收尾行为
+      （2026-12-06；`build_request` 的形参要含一个长度上界，否则第 3 条没法验）
 - [ ] 修第 4 条（`len < 0` 分支）与第 2 条（NULL 检查），这两条已能稳定复现
 - [ ] 修第 3 条：算出可用长度再 `snprintf`，超长返回错误而不是截断
 - [ ] 修第 5 条：初值改成 `malloc(1)` + `result[0] = '\0'`
