@@ -1,11 +1,18 @@
 /*
  * httpclient.h —— http-client 模块的对外接口
  *
- * 三个函数，对应一次 HTTP GET 的三个阶段：
+ * 五个函数。前三个对应一次 HTTP GET 的三个阶段，后两个是其中的两个步骤被单独
+ * 暴露出来的形态（2026-12-06）：
  *
- *   域名解析   http_host_to_ip     主机名 -> 点分十进制 IPv4 字符串（A 记录）
- *   连接建立   http_create_socket  建一条到 ip:80 的 TCP 连接，切成非阻塞
- *   请求与应答 http_send_request   发一个 GET，把应答字节原样收回
+ *   域名解析   http_host_to_ip       主机名 -> 点分十进制 IPv4 字符串（A 记录）
+ *   连接建立   http_create_socket    建一条到 ip:80 的 TCP 连接，切成非阻塞
+ *   请求与应答 http_send_request     发一个 GET，把应答字节原样收回
+ *   拼请求     http_build_request    host + resource -> 请求字节（带长度上界）
+ *   收应答     http_collect_response 描述符 -> 应答字节 + 长度
+ *
+ * 为什么后两个要单独存在：`http_send_request` 要连真实网络才有输入，用例控制不了
+ * 它收到什么、发出什么。把"拼"与"收"各自变成一个纯函数式的步骤之后，请求字节可以
+ * 与手写字面量逐字节比对，收尾行为可以用回环对端喂定长字节来断言——都不需要外网。
  *
  * 2026-12-05 从单文件程序拆出。三个函数体一行未改（逐行沿用 2026-11-24 入库的那份，
  * 原始素材 D:\7. http客户端请求\code\httprequest.c），只做了三件与行为无关的事：
@@ -17,26 +24,31 @@
  *   3. `main` 搬到 `src/main.c`，只链接 `libhttpclient.a`。驱动不重复编译模块源码，
  *      于是"库能被独立链接"每构建一次就被验证一次。
  *
- * 接口为什么这么薄：这一天只做"拆"，不做"改"。报文拼接与应答收集此刻都还在
- * `http_send_request` 内部（分别是一行 `sprintf` 和一个 `while` 循环），中间没有
- * 可单独调用的入口，所以**请求字节与收尾行为仍然无法离线断言**。把它们各自暴露成
- * 函数是 2026-12-06 的事，见 README 第 9 节；README 第 8 节是 15 条已知缺陷，
- * 下面每个函数各标注它牵涉哪几条。
+ * 接口为什么这么薄：2026-12-05 那一天只做"拆"，不做"改"。报文拼接与应答收集
+ * 当时都还在 `http_send_request` 内部（分别是一行 `sprintf` 和一个 `while` 循环）。
+ * 2026-12-06 把它们各自提成函数，于是"请求拼得对不对"与"应答收得对不对"第一次
+ * 有了能被用例断言的入口；README 第 8 节是 16 条已知缺陷，下面每个函数各标注它
+ * 牵涉哪几条。
  *
- * 调用约定三条，全部是对当前实现的描述，不是设计目标：
+ * 调用约定四条，全部是对当前实现的描述，不是设计目标：
  *
- *   - 失败表示不统一。`http_host_to_ip` 用 `NULL`，`http_create_socket` 用 `-1`；
- *     而 `http_send_request` **失败时也返回一块指针**（可能为 NULL），因为它的
- *     返回值同时承担"缓冲区"与"应答字节"两个角色，调用方无从判断成功与否。
+ *   - 失败表示不统一。`http_host_to_ip` 用 `NULL`，`http_create_socket` 用 `-1`，
+ *     `http_build_request` 与 `http_collect_response` 用 `-1` 加一份明确的出参；
+ *     而 `http_send_request` **失败时也返回指针**（现在失败是 NULL，成功也仍可能
+ *     是一块内容为空的缓冲区），因为它的返回值同时承担"缓冲区"与"应答字节"两个
+ *     角色，调用方只看返回值分不清"对端什么都没回"和"发送失败"。
  *   - `http_send_request` 返回的那块堆内存由调用方 `free`；socket 从不关闭，
  *     每次调用泄漏一个描述符（第 10 条）。
- *   - 三个函数都不可重入。`http_host_to_ip` 依赖 `gethostbyname` 与 `inet_ntoa`
- *     的静态缓冲区（第 14 条）：同一线程里连着调两次，第一次拿到的字符串会被
- *     第二次覆盖；跨线程并发调用则连缓冲区本身都没有保护。
+ *   - 三个解析/发送函数都不可重入。`http_host_to_ip` 依赖 `gethostbyname` 与
+ *     `inet_ntoa` 的静态缓冲区（第 14 条）：同一线程里连着调两次，第一次拿到的
+ *     字符串会被第二次覆盖；跨线程并发调用则连缓冲区本身都没有保护。
+ *     `http_build_request` 与 `http_collect_response` 不碰任何静态存储，可重入。
  */
 
 #ifndef HTTPCLIENT_H
 #define HTTPCLIENT_H
+
+#include <stddef.h>
 
 /* 把主机名解析成点分十进制 IPv4 字符串，例如 "example.com" -> "1.2.3.4"。 */
 /*
@@ -65,19 +77,66 @@ char *http_host_to_ip(const char *hostname);
 int http_create_socket(char *ip);
 
 /*
+ * 把一次 GET 的请求字节写进 out。不碰 socket、不碰网络、不分配内存。
+ *
+ * 写出来的字节（逐字节，2026-12-05 回环抓包核对过，12-06 起由用例钉住）：
+ *     GET <resource> HTTP/1.1\r\n
+ *     Host: <hostname>\r\n
+ *     Connection: close\r\n
+ *     \r\n
+ *     \r\n              ← 格式串 "%s\r\n" 碰上自带 \r\n 的宏，多一个空行
+ *
+ * cap 是 out 的容量，单位字节，**含结尾的 NUL**。返回写出的字节数（不含 NUL）；
+ * 装不下返回 -1，并且一个字节都不往 out 里写——这样调用方可以先拿一个小缓冲区
+ * 试探长度，失败后 out 里的旧内容也不会被半截请求污染。
+ *
+ * 为什么形参里有 cap：原来那行 `sprintf` 写的是 4096 字节的栈数组，两个 %s 直接
+ * 来自命令行，超长就按 C11 6.5.2.1p2 是未定义行为，实际表现是覆盖同一栈帧里的
+ * `sockfd` / `fdread` / `tv`（第 3 条，入库时已记录）。有了上界，"超长"变成
+ * 一个可断言的返回值，缺陷 3 随之关闭。
+ *
+ * 前提条件：hostname 与 resource 都是以 NUL 结尾的有效字符串（可以为空串）。
+ * 传 NULL 返回 -1，但这不是"上游没检查"的替代品——`http_host_to_ip` 返回 NULL
+ * 那条路仍然先崩在 `inet_addr` 里（第 2 条）。
+ */
+int http_build_request(const char *hostname, const char *resource,
+                       char *out, size_t cap);
+
+/*
+ * 从 fd 读到对端关闭为止，把收到的字节拼成以 NUL 结尾的字符串。
+ *
+ * 结束条件只有两个：`recv` 返回 0（对端关闭，请求里的 Connection: close 保证了
+ * 它一定会发生），或者 `select` 等满 5 秒。所以它**不解析应答**：没有状态行、
+ * 没有头部、不认 Content-Length、不认 chunked（第 13 条）。
+ *
+ * 成功返回 0，*out_buf 指向调用方要 `free` 的缓冲区，*out_len 是字节数
+ * （实现取的是 strlen，所以应答正文里出现 \0 会让长度偏短，同一批的第 13 条）。
+ * 失败返回 -1，*out_buf 置 NULL、*out_len 置 0。
+ *
+ * 失败只有三种来源：初始分配失败、`recv` 返回 -1（ECONNRESET / EINTR 等）、
+ * 追加时 realloc 失败。`select` 自己失败（返回 -1）**不算**失败——它走的是
+ * "等不到更多数据"那条路，返回 0 加一段已经收到的前缀（第 16 条）。
+ *
+ * 缺陷（照旧留在实现里，逐条修）：收应答是 O(n²)，每轮 strlen + strncat 都从头
+ * 扫一遍已收的字节（README 第 6 节）；`timeval` 与 `fd_set` 不在循环里重建
+ * （第 7、8 条）。
+ */
+int http_collect_response(int fd, char **out_buf, size_t *out_len);
+
+/*
  * 向 hostname:80 发一个 GET resource 请求，把应答字节原样收进一块堆内存返回。
  *
- * 拼出来的请求（逐字节）：
- *     GET <resource> HTTP/1.1\r\nHost: <hostname>\r\nConnection: close\r\n\r\n
- * 应答不做任何解析：状态行、头部、chunked 编码一概不处理（第 13 条）。
+ * 现在是三步的组合：`http_host_to_ip` → `http_create_socket` →
+ * `http_build_request` + `send` → `http_collect_response`。拼与收的逻辑都不再
+ * 在这个函数里，"发一个请求"因此没有第一手的行为可断言——它的价值只在于把三步
+ * 串起来，用例要断言的东西在另外三个函数上。
  *
- * 返回：调用方负责 free。失败时也返回指针，见文件头"调用约定"第一条。
+ * 返回：调用方负责 free；失败返回 NULL。socket 仍然不关闭（第 10 条），所以
+ * 每次成功调用泄漏一个描述符。
  *
- * 缺陷：sprintf 拼请求没有长度上界，两个 %s 直接来自命令行（第 3 条）；
- * recv 返回 -1 时仍走"追加"分支，realloc(p, 0) 返回 NULL 之后 strncat 写它
- * （第 4 条，已实测崩）；初值 malloc(sizeof(int)) 与"存空字符串"的用途不匹配
- * （第 5 条）；send 的返回值不检查，短写会丢字节（第 11 条）；select 的 timeval
- * 与 fd_set 在循环里不重建（第 7、8 条）。
+ * 缺陷：send 的返回值不检查，短写会丢字节（第 11 条）；`http_host_to_ip` 返回
+ * NULL 时仍然先崩在 `inet_addr`（第 2 条）；`malloc(sizeof(int))` 的初值（第 5 条，
+ * 现在在 `http_collect_response` 里）。
  */
 char *http_send_request(const char *hostname, const char *resource);
 

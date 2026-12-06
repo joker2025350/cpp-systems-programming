@@ -2,9 +2,9 @@
  * httpclient.c —— 手写 HTTP/1.1 请求、把应答原始字节取回（TCP 阻塞 socket + select）
  *
  * 实现来自 D:\7. http客户端请求\code\httprequest.c（2019 年的课程示例），
- * 2026-11-24 入库时是单文件程序，2026-12-05 拆出本文件与 include/httpclient.h。
- * 拆分只动了链接属性与文件位置，**函数体一行未改，缺陷一条未修**。
- * 15 条已知缺陷见 README 第 8 节，按日期逐条修的过程见第 7 节。
+ * 2026-11-24 入库时是单文件程序，2026-12-05 拆出本文件与 include/httpclient.h，
+ * 2026-12-06 又把"拼请求"与"收应答"各提成一个函数。
+ * 16 条已知缺陷见 README 第 8 节，按日期逐条修的过程见第 7 节。
  *
  * 入库时只做了"让它在 -Wall -Wextra -Wconversion 与加严旗标下零警告"所必需的改动，
  * 都是编译层面的事，输出字节与原始示例完全相同（历史记录，留在这里便于与原文对照）：
@@ -47,6 +47,16 @@
 #define CONNETION_TYPE		"Connection: close\r\n"
 
 #define BUFFER_SIZE		4096
+
+/*
+ * 请求的格式串，也就是"请求字节长什么样"的唯一出处（README 第 3 节按它逐字节写）。
+ * 写成相邻字符串字面量而不是行尾反斜杠续行：续行时行尾多一个空格会被悄悄拼进请求，
+ * 肉眼看不出来（这是 2026-11-24 入库时就改掉的）。
+ */
+#define REQUEST_FORMAT		"GET %s %s\r\n"		\
+				"Host: %s\r\n"		\
+				"%s\r\n"		\
+				"\r\n"
 
 
 /*
@@ -92,6 +102,107 @@ int http_create_socket(char *ip) {
 }
 
 /*
+ * 拼请求。两遍 snprintf：第一遍只问"要多少字节"，第二遍才写。
+ *
+ * 为什么不直接用 sprintf 再检查长度：sprintf 写越界的那一刻就已经是 C11 6.5.2.1p2
+ * 的未定义行为，事后检查救不回来。snprintf 则按 C11 7.21.6.5p4 保证"最多写 cap-1
+ * 个字符再加一个 NUL"，返回的是"若容量足够会写多少个字符"，于是"够不够"可以在
+ * 写入之前判断。
+ *
+ * 先问长度再写，是为了让失败时 out 一个字节都不动：只写一遍的话，snprintf 会先把
+ * 前缀写进去再返回"还需要更多"，失败路径上 out 就被半截请求污染了。
+ */
+int http_build_request(const char *hostname, const char *resource,
+		       char *out, size_t cap) {
+
+	if (hostname == NULL || resource == NULL || out == NULL) return -1;
+	if (cap == 0) return -1;
+
+	int need = snprintf(NULL, 0, REQUEST_FORMAT,
+			    resource, HTTP_VERSION, hostname, CONNETION_TYPE);
+	if (need < 0) return -1;
+	if ((size_t)need >= cap) return -1;
+
+	(void)snprintf(out, cap, REQUEST_FORMAT,
+		       resource, HTTP_VERSION, hostname, CONNETION_TYPE);
+
+	return need;
+}
+
+/*
+ * 收应答：select 等可读 -> recv 一次最多 4096 字节 -> 追加到堆上的字符串，
+ * 直到 recv 返回 0 或 select 等满 5 秒。函数体是 2026-12-05 那个 while 循环的
+ * 原样搬移，唯一的语义改动是 recv 返回 -1 的处理（见下面第 4 条那段注释）。
+ *
+ * 照旧没有动的地方：初始分配仍是 malloc(sizeof(int))，与"存空字符串只要 1 字节"
+ * 这个用途不匹配（第 5 条）；timeval 与 fd_set 仍不在循环里重建（第 7、8 条）；
+ * 追加仍是 strlen + strncat，也就是每轮从头扫一遍（性能一节说它是 O(n²)）。
+ */
+int http_collect_response(int fd, char **out_buf, size_t *out_len) {
+
+	if (out_buf == NULL || out_len == NULL) return -1;
+
+	*out_buf = NULL;
+	*out_len = 0;
+
+	char buffer[BUFFER_SIZE] = {0};
+
+	fd_set fdread;
+
+	FD_ZERO(&fdread);
+	FD_SET(fd, &fdread);
+
+	struct timeval tv;
+	tv.tv_sec = 5;
+	tv.tv_usec = 0;
+
+	char *result = malloc(sizeof(int));
+	if (result == NULL) return -1;
+	memset(result, 0, sizeof(int));
+
+	while (1) {
+
+		int selection = select(fd+1, &fdread, NULL, NULL, &tv);
+		if (!selection || !FD_ISSET(fd, &fdread)) {
+			break;
+		} else {
+
+			memset(buffer, 0, (size_t)BUFFER_SIZE);
+			int len = (int)recv(fd, buffer, (size_t)BUFFER_SIZE, 0);
+			if (len == 0) { // disconnect
+				break;
+			}
+
+			/*
+			 * 第 4 条：原来这里没有这一行，len == -1 会被当成"追加 -1 字节"，
+			 * (size_t)len 变成 SIZE_MAX，长度回绕成 0，realloc(p, 0) 释放并
+			 * 返回 NULL，紧接着 strncat 写 NULL。给出返回值语义之后，recv
+			 * 的 -1 只能是失败——这就是修法本身，不是顺手改的。
+			 */
+			if (len < 0) {
+				free(result);
+				return -1;
+			}
+
+			char *grown = realloc(result, strlen(result) + (size_t)len + 1);
+			if (grown == NULL) {
+				free(result);
+				return -1;
+			}
+			result = grown;
+
+			strncat(result, buffer, (size_t)len);
+		}
+
+	}
+
+	*out_buf = result;
+	*out_len = strlen(result);
+
+	return 0;
+}
+
+/*
  * 发一个 GET 请求，把应答原样收进堆上的字符串返回。
  * 调用方负责 free；没有 close(sockfd)，描述符在这里泄漏（README 第 8 节第 10 条）。
  */
@@ -101,53 +212,23 @@ char * http_send_request(const char *hostname, const char *resource) {
 	int sockfd = http_create_socket(ip);
 
 	char buffer[BUFFER_SIZE] = {0};
-	sprintf(buffer,
-"GET %s %s\r\n"
-"Host: %s\r\n"
-"%s\r\n"
-"\r\n",
-
-		resource, HTTP_VERSION,
-		hostname,
-		CONNETION_TYPE
-	);
-
-	send(sockfd, buffer, strlen(buffer), 0);
-
-
-
-	//select
-
-	fd_set fdread;
-
-	FD_ZERO(&fdread);
-	FD_SET(sockfd, &fdread);
-
-	struct timeval tv;
-	tv.tv_sec = 5;
-	tv.tv_usec = 0;
-
-	char *result = malloc(sizeof(int));
-	memset(result, 0, sizeof(int));
-
-	while (1) {
-
-		int selection = select(sockfd+1, &fdread, NULL, NULL, &tv);
-		if (!selection || !FD_ISSET(sockfd, &fdread)) {
-			break;
-		} else {
-
-			memset(buffer, 0, (size_t)BUFFER_SIZE);
-			int len = (int)recv(sockfd, buffer, (size_t)BUFFER_SIZE, 0);
-			if (len == 0) { // disconnect
-				break;
-			}
-
-			result = realloc(result, (strlen(result) + (size_t)len + 1) * sizeof(char));
-			strncat(result, buffer, (size_t)len);
-		}
-
+	int n = http_build_request(hostname, resource, buffer, sizeof buffer);
+	if (n < 0) {
+		return NULL;
 	}
+
+	send(sockfd, buffer, (size_t)n, 0);
+
+	char *result = NULL;
+	size_t len = 0;
+
+	if (http_collect_response(sockfd, &result, &len) != 0) {
+		return NULL;
+	}
+
+	/* 驱动按 %s 打印，长度这里用不上；它留给"按字节输出"的下一个调用方。 */
+	(void)len;
 
 	return result;
 }
+

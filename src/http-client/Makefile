@@ -5,7 +5,7 @@
 #   make            构建静态库与命令行工具（默认）
 #   make lib        只构建静态库 bin/libhttpclient.a
 #   make cli        只构建命令行工具 bin/http-client
-#   make test       构建并运行离线用例（接口与名字解析，链接 libhttpclient.a）
+#   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为，链接 libhttpclient.a）
 #   make check      跑命令行行为检查（缺参数、退出码、输出）
 #   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
 #   make bench      暂无可量的吞吐，打印原因后正常退出
@@ -43,6 +43,7 @@ OUT      ?= bin
 LIB      := $(OUT)/libhttpclient.a
 CLI      := $(OUT)/http-client
 TESTAPI  := $(OUT)/test_api
+TESTWIRE := $(OUT)/test_wire
 
 LIB_OBJ  := $(OUT)/httpclient.o
 CLI_OBJ  := $(OUT)/main.o
@@ -72,9 +73,17 @@ $(CLI): $(CLI_OBJ) $(LIB)
 $(TESTAPI): tests/test_api.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
 
-test: $(TESTAPI)
+# test_wire 用到 socket / bind / listen / accept / setsockopt（回环上自建一对连接），
+# 都是 <sys/socket.h> 里的核心 POSIX 声明，不需要 feature test macro；这一点与库本身
+# 一致，所以两个测试二进制共用同一套 CPPFLAGS。
+$(TESTWIRE): tests/test_wire.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
+
+test: $(TESTAPI) $(TESTWIRE)
 	@echo
 	@$(TESTAPI)
+	@echo
+	@$(TESTWIRE)
 
 check: $(CLI)
 	@sh tests/smoke.sh $(CLI)
@@ -85,21 +94,23 @@ sanitize:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitize \
 		CFLAGS='$(CFLAGS) $(SAN_FLAGS)' sanitize-run
 
-sanitize-run: all $(TESTAPI)
+sanitize-run: all $(TESTAPI) $(TESTWIRE)
 	@echo "\n--- 接口与名字解析用例（ASan + UBSan）---"
 	@$(TESTAPI)
+	@echo "\n--- 请求字节与收尾行为用例（ASan + UBSan）---"
+	@$(TESTWIRE)
 	@echo "\n--- 命令行行为（ASan + UBSan）---"
 	@sh tests/smoke.sh $(CLI)
 
 # 现在没有可量的东西：单次请求的墙钟时间由两段 RTT 主导（DNS 解析、TCP 握手）
 # 加上对端生成应答的时间，程序自身只有几次 memcpy 与 realloc，量出来的是网络噪声。
-# 有一处复杂度可以直接读出来——收应答是 O(n²)，因为每轮都用 strlen + strncat
-# 从头扫一遍已收的字节（README 第 6 节）。要量"追加 n 字节拷贝了多少字节"，
-# 必须先有 collect_response 这个可调用的入口，排在 12-06 之后。
+# 可量的入口 12-06 已经存在了（http_collect_response，回环上喂固定长度即可），
+# 但要量的是"追加 n 字节一共拷贝了多少字节"，那得先把它改成 (buf, len, cap)
+# 三元组（README 第 6 节），否则量出来的仍是 O(n²) 的现状而不是可比的数字。
 # 留这个目标是为了让根 Makefile 的 make bench 不必按模块写例外。
 bench:
 	@printf 'http-client：暂无可量的吞吐——单次请求的耗时由 RTT 主导；\n'
-	@printf '  收应答的 O(n^2) 追加要等 collect_response 拆出来之后才能量（README 第 6 节）。\n'
+	@printf '  收应答的 O(n^2) 追加要等它改成 (buf, len, cap) 之后才有可比的数字（README 第 6 节）。\n'
 
 clean:
 	rm -rf $(OUT)

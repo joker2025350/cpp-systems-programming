@@ -4,11 +4,11 @@
 应答字节拼成一个字符串，中间不经过任何 HTTP 库。代码来自
 `D:\7. http客户端请求\code\httprequest.c`（2019 年的课程示例）。
 
-2026-11-24 入库（单文件程序），2026-12-05 拆成库。当前状态一句话：
-**`httpclient.h` 暴露三个函数，`main.c` 只链接 `libhttpclient.a`；逻辑与 2019 年那份
-逐字节相同，15 条缺陷一条未修**（第 8 节）。报文级用例要等 12-06 把"拼请求"与
-"收应答"各自暴露成函数之后才写得出来。第二阶段窗口是 2026-12-05 ~ 2026-12-12，
-按第 9 节的顺序逐日推进。
+2026-11-24 入库（单文件程序），2026-12-05 拆成库，2026-12-06 把"拼请求"与
+"收应答"各提成一个函数。当前状态一句话：**`httpclient.h` 暴露五个函数，
+`main.c` 只链接 `libhttpclient.a`；请求字节与应答收尾第一次有了能离线断言的入口，
+16 条已知缺陷里第 3、4 条已修，其余照旧**（第 8 节）。第二阶段窗口是
+2026-12-05 ~ 2026-12-12，按第 9 节的顺序逐日推进。
 
 ## 目录结构
 
@@ -16,32 +16,42 @@
 src/http-client/
 ├── Makefile                 all / lib / cli / test / check / sanitize / bench / clean
 ├── README.md                本文件
-├── include/httpclient.h     对外接口（3 个函数 + 调用约定）
+├── include/httpclient.h     对外接口（5 个函数 + 调用约定）
 ├── src/
-│   ├── httpclient.c         实现：域名解析、连接建立、请求与应答，不含 main
+│   ├── httpclient.c         实现：域名解析、连接建立、拼请求、收应答，不含 main
 │   └── main.c               薄驱动：看参数、调库、把应答打到 stdout
 └── tests/
     ├── test_api.c           3 项：签名契约与名字解析（链接 libhttpclient.a）
+    ├── test_wire.c          22 项：请求字节逐字节、容量边界、收尾行为（回环 TCP）
     └── smoke.sh             5 项：命令行行为（缺参数、退出码、无输出）
 ```
 
 没有 `tsan`：全程单连接、单描述符、单线程，没有并发可查。`bench` 目标存在但只打印
-原因——可量的对象（收应答的拷贝量）要先有 `collect_response` 这个入口，见第 6 节。
+原因——可量的对象（收应答的拷贝量）已经能调到了（`http_collect_response`），但要量的是
+"追加 n 字节一共拷贝了多少字节"，那得先把它改成 `(buf, len, cap)` 三元组，见第 6 节。
 
 ## 对外接口
 
-三个函数，对应一次 GET 的三个阶段：名字解析 `http_host_to_ip`、连接建立
-`http_create_socket`、请求与应答 `http_send_request`。签名、失败表示、内存所有权、
-可重入性都写在 `include/httpclient.h` 的注释里，那里是唯一权威；本文件不重复一遍，
-免得两处说法漂移。
+五个函数。前三个是一次 GET 的三个阶段——名字解析 `http_host_to_ip`、连接建立
+`http_create_socket`、请求与应答 `http_send_request`；后两个是其中两个步骤被单独
+暴露出来的形态——`http_build_request`（host + resource + 容量 → 请求字节）与
+`http_collect_response`（描述符 → 应答字节 + 长度）。签名、返回码、失败时出参的
+状态、内存所有权、可重入性都写在 `include/httpclient.h` 的注释里，那里是唯一权威；
+本文件不重复一遍，免得两处说法漂移。
 
-接口只有三个，是因为拆分前它们就是那个单文件里的三个函数，这一天只做"搬进库 +
-改链接属性"，函数体一行未动。**真正缺的两个入口是 `build_request`（host +
-resource → 请求字节）与 `collect_response`（一个描述符 → 应答字节 + 长度）**，
-它们现在还在 `http_send_request` 内部：前者是一行 `sprintf`，后者是一个 `while`
-循环。没有这两个入口，"请求拼得对不对"与"应答收得对不对"都只能连真实网络碰运气，
-第 8 节里至少 6 条缺陷（第 1、3、4、5、11、13 条）因此在拆分之前写不成断言。
-12-06 做这件事。
+前三个函数是 2026-12-05 拆库时的形态：它们本来就在那个单文件里，那天只做"搬进库 +
+改链接属性"，函数体一行未动。**真正缺的两个入口是拼请求与收应答**，它们当时还在
+`http_send_request` 内部：前者是一行 `sprintf`，后者是一个 `while` 循环。没有这两个
+入口，"请求拼得对不对"与"应答收得对不对"都只能连真实网络碰运气，第 8 节里第 1、3、
+4、5、11、13 条因此在拆分之前写不成断言。12-06 补上之后，第 3、4 条随之关闭
+（理由见第 7 节），其余四条仍然开着。
+
+有两条约定是从实现里读出来、而不是设计出来的，用之前必须知道：
+
+- `http_build_request` 的 `cap` 是**含结尾 NUL 的容量**。所以"恰好装下"是
+  `cap == 返回值 + 1`，`cap == 返回值` 会返回 -1。
+- 失败时它一个字节都不往 `out` 里写。实现是两遍 `snprintf`（第一遍只要长度），
+  代价是格式化两次，换来的是失败路径上 `out` 不被半截请求污染。
 
 有一处只改了名字：`host_to_ip` → `http_host_to_ip`。C 只有一层全局命名空间，
 外部符号必须带模块前缀，否则与别处的同名函数在链接期冲突，而报错点会落在调用方。
@@ -63,6 +73,9 @@ Connection: close\r\n
 
 三处值得说：
 
+- 上面这四行不再是"照着格式串读出来的描述"：2026-12-06 起它由 `tests/test_wire.c`
+  钉住，期望值是**手写**的字面量，逐字节 `memcmp`（含结尾 NUL），输入换一组
+  （`/doc.txt?x=1` + `localhost`）再比一遍。
 - `Host` 在 HTTP/1.1 里是必需字段，缺了服务器应当回 400（RFC 9110 §7.2 规定
   客户端"必须"发送，服务器"必须"拒绝缺失的请求）。
 - `Connection: close` 把连接的生命周期钉成"一次请求一次连接"，于是"`recv` 返回 0"
@@ -77,14 +90,19 @@ Connection: close\r\n
   这个空行正好落在"下一次请求行"的位置上，而连接随即关闭。入库时这段字节是照着
   格式串读出来的，写成了四个 CRLF 结束；12-05 抓包对了一遍，改成上面这样。
 
-**收数据的结构**：`connect` 成功后立刻把 socket 切成 `O_NONBLOCK`，然后
-`select` 等可读 → `recv` 一次最多 4096 字节 → 追加到堆上的字符串，直到
-`select` 超时或 `recv` 返回 0。所以它是"非阻塞读 + 事件等待"，但全程只有一条连接、
-一个描述符。
+**收数据的结构**（`http_collect_response`）：`select` 等可读 → `recv` 一次最多
+4096 字节 → 追加到堆上的字符串，直到 `recv` 返回 0 或 `select` 等满 5 秒。所以它是
+"非阻塞读 + 事件等待"，但全程只有一条连接、一个描述符。
 
 `select` 的语义有两处容易记错：第一个参数是"**关心的最大描述符 + 1**"，不是描述符
 个数；要关心的描述符用 `FD_SET` 记进一个 `fd_set` 位图。这两点在 dns-client 里
 没有出现（那边是阻塞的 `recvfrom`），是本模块与它最实质的差别。
+
+三个结束条件里有两条要分开看：`recv` 返回 0 是**协议意义上的收完**（对端关闭），
+`select` 返回 0 是**时间意义上的收完**（5 秒没等到更多字节），而 `select` 返回 -1
+（EINTR 或描述符被关掉）在实现里走的是同一条路——于是"读失败"与"读完了"在返回值
+上分不开，见第 16 条。第三种（`recv` 返回 -1）原来是第四条缺陷，12-06 起单独判为
+失败。
 
 **应答不解析。** 拿到的字节流原样返回，`main` 用 `printf("%s")` 打出来。状态行、
 头部字段、`Content-Length`、chunked 解码一概不处理（第 8 节第 13 条）。
@@ -96,7 +114,7 @@ cd src/http-client
 make              # 静态库 bin/libhttpclient.a + 命令行 bin/http-client
 make lib          # 只建库
 make cli          # 只建命令行（链接 libhttpclient.a，不重编模块源码）
-make test         # tests/test_api（3 项，进程内，不碰网络）
+make test         # test_api + test_wire（3 + 22 项，进程内，回环 TCP，不出网）
 make check        # tests/smoke.sh（5 项，命令行行为）
 make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
 make bench        # 暂无吞吐可量，打印原因
@@ -128,34 +146,47 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 
 ## 测试与验证
 
-环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-05
-拆库后复测的结果；11-24 入库那次只有 `make test` 的 5 项（当时是 `smoke.sh` 一套），
-其余结论相同。
+环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-06
+的复测结果；11-24 入库那次只有 `smoke.sh` 的 5 项，12-05 拆库后是 3 + 5 项。
 
 | 项目 | 结果 |
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
-| 加严构建 | 0 条警告（在默认三项之上再加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`，合计十一个 `-W`） |
-| `make test` | **3 项**，0 失败（`tests/test_api.c`，链接 `libhttpclient.a`） |
+| 加严构建 | 0 条警告（在默认三项之上再加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`，合计十二个 `-W`） |
+| `make test` | **25 项**，0 失败（`tests/test_api.c` 3 项 + `tests/test_wire.c` 22 项，都只链接 `libhttpclient.a`） |
 | `make check` | **5 项**，0 失败（`tests/smoke.sh`） |
-| `make sanitize` | 0 条警告，3 + 5 项全过，无 ASan/UBSan 报告 |
-| 库的符号 | `nm -g --defined-only bin/libhttpclient.a` 只有 `http_host_to_ip` / `http_create_socket` / `http_send_request` 三个 `T`；`nm -u` 里没有本模块自己的符号 |
-| 真实请求（回环） | 临时副本把端口从 80 改成 8080（其余逐字节相同）：假服务器收到的请求是 `GET /doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\r\n`，回一份 `Content-Length: 5` 的应答，客户端原样取回 |
-| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` / `make check` 全过 |
+| `make sanitize` | 0 条警告，25 + 5 项全过，无 ASan/UBSan 报告 |
+| 库的符号 | `nm -g --defined-only bin/libhttpclient.a` 恰好五个 `T`：`http_host_to_ip` / `http_create_socket` / `http_build_request` / `http_collect_response` / `http_send_request`；`nm -u` 里没有本模块自己的符号 |
+| 变异检验 | 三处变异分别命中 2 / 5 / 崩溃：`cap` 边界 `>=` 改 `>` 命中 2 项，`*out_len` 除以 2 命中 5 项，去掉 `len < 0` 那条守卫则进程直接 abort（`free(): double free detected in tcache 2`，退出码 134） |
+| 真实请求（回环） | 临时副本把端口从 80 改成 8080（其余逐字节相同）：假服务器收到的仍是 `GET /doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\r\n`，回一份 `Content-Length: 5` 的应答，客户端原样取回 |
+| 对端 RST（回环） | 同一条临时副本，假服务器 accept 后 `SO_LINGER(1,0)` 关闭：默认构建与 ASan 构建都以退出码 2 结束、stderr 一行说明，不再崩溃——11-24 在这一条上段错误 |
+| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` 1020 项、`make check` / `make sanitize` / `make bench` 全过 |
 
-**这 8 项钉住的是什么。** `test_api` 三件事：三个函数的签名契约（写进显式类型的
-函数指针里，漂移就编不过）、`localhost` 经 `/etc/hosts` 解析成 `127.0.0.1`、
-以及"两次调用共用一块静态缓冲区"（第 14 条的可观测形式）。它是本模块唯一不碰网络的
-路径：glibc 的 NSS 顺序里 files 在 dns 之前，`localhost` 不会发出查询。
-`smoke.sh` 五项钉命令行：二进制能起、无参数时退出码非 0（实测 255）、无参数时无输出、
-**只给一个参数时同样拒绝且不碰网络**、重复调用退出码一致。最后一项是 dns-client
-没有的：本程序的判据是 `argc < 3`，写错成 `argc < 2` 就会拿 `argv[2]`（空指针）
-去 `sprintf`。
+**这 30 项各自钉住什么。** `test_api` 三件事：三个函数的签名契约（写进显式类型的
+函数指针里，漂移就编不过，12-06 又加了两个新函数进去）、`localhost` 经 `/etc/hosts`
+解析成 `127.0.0.1`、以及"两次调用共用一块静态缓冲区"（第 14 条的可观测形式）。
+它是本模块唯一碰 NSS 的路径：glibc 的 NSS 顺序里 files 在 dns 之前，`localhost`
+不会发出查询。
 
-**这 8 项钉不住的是什么。** 请求字节与应答收尾一条都没验——两件事都关在
-`http_send_request` 里面，输入没法由用例控制。上表那一行"真实请求"用的是临时副本 +
-假服务器，那是验证手段，不是用例：它不会随 `make test` 重跑，端口也改掉了。
-把两段各自暴露成函数之后（12-06），这些才会变成断言，见第 9 节。
+`test_wire` 22 项分两组：
+
+- **请求字节 12 项。** 两组输入（`/` 与 `/doc.txt?x=1`）逐字节比对手写的期望值，
+  含结尾 NUL——这钉住三件事：`Host` 字段在、`Connection: close` 后面的三个 CRLF
+  一个不多一个不少、resource 原样拼进去不做转义。容量边界四项：`cap` 等于
+  字节数 + 1 时恰好装下、等于字节数时返回 -1、失败时 `out` 的首字节与末字节仍是
+  哨兵、`cap = 0` 返回 -1。空指针三项（`out` / `hostname` / `resource`）。
+  最后一对是第 3 条的正反例：5000 字符的主机名装不进 4096 要返回 -1，
+  而 4000 字符装得下且仍以两个 CRLF 收尾——只有前一项时，"永远返回 -1"同样通过。
+- **收尾行为 10 项。** 全部在回环上自建一对已连上的 TCP 描述符（`socket` / `bind` /
+  `listen` / `connect` / `accept`，全在本进程内，不 fork、不起线程、不出网）：
+  一份完整应答（状态行 + `Content-Length` + 正文）逐字节相同；对端一个字节不发就
+  关闭时返回 0 与空串；12288 字节分三轮以上收完（钉 `realloc` + `strncat` 的追加
+  循环，单轮就收完的用例对这段是盲的）；对端 RST 时返回 -1 且出参置空（第 4 条）。
+
+**仍然钉不住的是什么。** 三条：①`send` 的短写（第 11 条）——回环上 4 KiB 以内不会
+发生，要构造需要把对端接收窗口压到极小；②`connect` 无超时（第 9 条）——断言它要
+等两三分钟；③`select` 返回 -1 与返回 0 无法区分（第 16 条）——要构造需要给一个
+会被同时关掉的描述符，会掩盖真正要测的东西。这三条都只记在已知局限里，不假装测过。
 
 下面两条是 2026-11-24 入库时复现的，也是 `/tmp` 里的临时副本，仓库源码没改；
 文件路径与行号是当时的（那个文件 12-05 已拆成 `src/httpclient.c`）：
@@ -187,7 +218,20 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
 
 链条是：`len == -1` → `realloc(result, strlen + (size_t)(-1) + 1)` = `realloc(result, 0)`
 → glibc 释放并返回 NULL → `strncat(NULL, buffer, SIZE_MAX)`。对应第 8 节第 4 条，
-这是全篇最严重的一处。
+这是入库时全篇最严重的一处。
+
+**这条 12-06 已修。** 同一台假服务器、同一条路径现在以退出码 2 结束：
+
+```
+$ ./bin/http-client localhost /doc.txt          # 对端 accept 后 SO_LINGER(1,0) 关闭
+http-client: 请求失败（域名解析、连接、缓冲区或对端异常）      # stderr
+$ echo $?
+2
+```
+
+ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` 里那两项
+（`对端 RST：返回 -1`、`出参置 NULL`）随 `make test` 每次都跑。修法与为什么现在能修，
+见第 7 节 12-06 那一条。
 
 ## 性能
 
@@ -201,12 +245,34 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
 一个 1 MiB 的应答按 4096 字节分块是 256 轮，累计扫描量约
 `256 × 1 MiB / 2 ≈ 128 MiB`。这个量级无关痛痒，但它是"边收边拼字符串"这种写法的
 固有代价：正确做法是维护 `(buf, len, cap)` 三元组，追加时只写 `buf + len`，
-扩容按 2 倍增长。要做这件事必须先有个"收应答"的函数，所以它排在
-`collect_response` 拆出来之后（12-06 起）；同时才有可测的对象——喂一段固定长度的
-应答，量"追加 n 字节一共拷贝了多少字节"。`make bench` 目前只打印这段原因，
-不留空目标，也不假装量过。
+扩容按 2 倍增长。12-06 拆出 `http_collect_response` 之后这个函数已经能被直接调用，
+但可量的对象还不是它现在的样子——要量"追加 n 字节一共拷贝了多少字节"，得先换成
+三元组，否则量出来的只是"O(n²) 现在有多慢"，与改完之后的数字不可比。
+`make bench` 目前只打印这段原因，不留空目标，也不假装量过。
 
 ## 实现记录
+
+### 2026-12-06 拆出"拼请求"与"收应答"（第二阶段第 2 天）
+
+入口从三个变成五个：新增 `http_build_request`（host + resource + 容量 → 请求字节）
+与 `http_collect_response`（描述符 → 字节 + 长度），`http_send_request` 退化成把三步
+串起来。**两段代码是从 `http_send_request` 里原样搬出来的**，搬的过程中只发生了三件
+必须发生的事：
+
+| 变化 | 为什么必须发生 |
+|---|---|
+| 拼请求改成"两遍 `snprintf` + 容量上界" | 拆出函数就必须有返回值语义，而没有上界的 `sprintf` 无法表达"装不下"：C11 6.5.2.1p2 把写越界定为未定义行为，事后检查救不回来。第 3 条因此关闭 |
+| `recv` 返回 -1 单独判为失败 | 同上：函数的返回值要表达"收没收到"，`len == -1` 在这个语义里只能是失败。第 4 条因此关闭 |
+| 驱动多一个 `response == NULL` 分支（退出码 2） | `http_send_request` 现在会返回 NULL。按 C11 7.21.6.1p8，`%s` 要求参数指向以 NUL 结尾的字符数组，把 NULL 交给 `printf` 是未定义行为 |
+
+两条缺陷是"拆"的副产品而不是顺手修的：判据是**给出返回值语义就必然要做这个判断**。
+反过来说，凡是不影响返回值语义的都没动——初始分配仍是 `malloc(sizeof(int))`
+（第 5 条）、`timeval` 与 `fd_set` 仍不在循环里重建（第 7、8 条）、socket 仍不
+`close`（第 10 条）、`send` 的返回值仍不检查（第 11 条）、`select` 返回 -1 仍与
+返回 0 走同一条路（第 16 条，12-06 新记）。
+
+新增 `tests/test_wire.c` 22 项（请求字节 12 + 收尾行为 10），与 `test_api` 一起挂在
+`make test` 与 `make sanitize` 下。期望值全部手写，不从程序输出抄。
 
 ### 2026-12-05 拆库（第二阶段第 1 天）
 
@@ -258,6 +324,11 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
 按"触发了会怎样"分组：第一组是**会崩或写坏内存**的，第二组是**语义错了但当前
 不崩**的，第三组是资源与协议覆盖面的缺口。每条都给标准依据。
 
+编号**不重排**：源码注释、头文件与提交信息里都写着"第 N 条"，改编号会让它们指向
+错条目。修掉的条目留在原位、划掉标题、写明修法日期与验法，指向第 7 节。
+现在 16 条里第 3、4 条已关闭（2026-12-06），第一条组的另外三条与第二、三组整体
+仍然开着。
+
 **会崩 / 会写坏内存**
 
 1. **`socket()` 的返回值不检查。** 失败时返回 -1（POSIX `<sys/socket.h>` 的规定，
@@ -268,18 +339,23 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
    `http_create_socket(NULL)` 到 `inet_addr(NULL)` 解引用空指针。**已实测崩**
    （第 5 节），ASan 报在 `inet_addr` 内部。依据：`inet_addr` 的参数必须是有效的
    以 NUL 结尾的字符串。
-3. **`sprintf` 拼请求没有长度上界。** `buffer` 是 4096 字节的栈数组，格式串里两个
-   `%s` 直接来自命令行，长度任意；超出时按 C11 6.5.2.1 是未定义行为，实际表现是
-   覆盖同一栈帧里的 `sockfd` / `fdread` / `tv`。HTTP 层的惯例上限是请求行加头部
-   8 KiB（RFC 9112 §3 允许实现自行设定上限，主流实现取 8 KiB），代码里一条检查都
-   没有。
-4. **`recv` 返回 -1 时仍走"追加"分支。** 只有 `len == 0` 被当作断开处理；
-   `len == -1`（EAGAIN / EINTR / ECONNRESET）继续往下：
+3. ~~**`sprintf` 拼请求没有长度上界。**~~ **已修 2026-12-06**，改法是
+   `http_build_request` 先问长度再写，`cap` 不够返回 -1 且不写一个字节（第 7 节）。
+   留在这里是为了编号不重排——源码、头文件与提交信息里都写着"第 N 条"。
+   修之前的形态：`buffer` 是 4096 字节的栈数组，格式串里两个 `%s` 直接来自命令行，
+   长度任意；超出时按 C11 6.5.2.1p2 是未定义行为，实际覆盖同一栈帧里的
+   `sockfd` / `fdread` / `tv`。HTTP 层的惯例上限是请求行加头部 8 KiB
+   （RFC 9112 §3 允许实现自行设定上限，主流实现取 8 KiB）。
+   验法：`test_wire` 的两项——5000 字符的主机名装不进 4096 返回 -1；4000 字符装得下
+   且以两个 CRLF 收尾（没有对照组的话"永远返回 -1"也能过）。
+4. ~~**`recv` 返回 -1 时仍走"追加"分支。**~~ **已修 2026-12-06**：`len < 0` 现在
+   释放缓冲区并返回 -1，出参置 NULL（第 7 节）。修之前的链条：只有 `len == 0` 被
+   当作断开处理，`len == -1`（EAGAIN / EINTR / ECONNRESET）继续往下，
    `realloc(result, strlen + (size_t)len + 1)` 里 `(size_t)-1` 是 `SIZE_MAX`，
-   长度变成 0，`realloc` 释放原块并返回 NULL，接着
+   长度回绕成 0，`realloc` 释放原块并返回 NULL，接着
    `strncat(NULL, buffer, SIZE_MAX)`。**已实测崩**（第 5 节）。
-   若 `strlen(result)` 不为 0，则退化成"追加 0 字节然后继续循环"，
-   同样没有退出条件。
+   验法：`test_wire` 的 `对端 RST` 两项（回环上 `SO_LINGER(1,0)` 关闭）
+   + 一次真实的 RST 端到端（退出码 2）。
 5. **`result` 的初始分配与用途不匹配。** `malloc(sizeof(int))` 给 4 字节，用途是
    "存一个空字符串"，而空字符串只要 1 字节。在 x86-64 上 `sizeof(int) == 4 >= 1`，
    所以"恰好够用"是巧合：换成更窄的整型或别的 ABI 就变成"分配 2 字节、
@@ -322,21 +398,33 @@ AddressSanitizer: SEGV on unknown address 0x000000000000
 15. **只取 `h_addr_list[0]`。** 一个主机名解析出多个地址时只用第一个，
     第一个不可达不会尝试下一个。
 
+**2026-12-06 新记的一条（语义错误，当前不崩）**
+
+16. **`select` 返回 -1 与返回 0 走同一条路。** 判据是 `if (!selection || ...) break;`，
+    `selection == -1` 时同样 `break`，于是"读失败"（EINTR、描述符被关、
+    `fd` 不合法得到 EBADF）与"5 秒内没有更多数据"在返回值上完全一样：调用方拿到
+    0 和一段已经收到的前缀，无从分辨这是完整应答还是半截。依据是 POSIX 对
+    `select` 的规定——超时返回 0，出错返回 -1 并置 `errno`；两者只能靠返回值与
+    `errno` 区分，实现两个都没看。这一条在拆出 `http_collect_response` 之前只是
+    "循环里的一个 break"，现在它是公开函数的契约缺口，所以单独记。
+
 ## 待办
 
 第二阶段（2026-12-05 ~ 2026-12-12）按这个顺序推进，一天一条：
 
 - [x] 拆成 `include/httpclient.h` + `libhttpclient.a` + 薄驱动（第一件，2026-12-05）
-- [ ] 把"拼请求"与"收应答"各暴露成一个函数，补固定输入的用例：
-      给定 host 与 resource → 断言请求字节；给定一段应答字节 → 断言收尾行为
-      （2026-12-06；`build_request` 的形参要含一个长度上界，否则第 3 条没法验）
-- [ ] 修第 4 条（`len < 0` 分支）与第 2 条（NULL 检查），这两条已能稳定复现
-- [ ] 修第 3 条：算出可用长度再 `snprintf`，超长返回错误而不是截断
+- [x] 把"拼请求"与"收应答"各暴露成一个函数，补固定输入的用例（2026-12-06；
+      连带关闭第 3、4 条）
+- [ ] 修第 2 条（`gethostbyname` 返回 NULL 时终止）：可稳定复现，且它是唯一
+      还能让进程崩的一条；修完 `test_api` 的签名契约那三项要加一组空输入
 - [ ] 修第 5 条：初值改成 `malloc(1)` + `result[0] = '\0'`
 - [ ] 加 `close`，把第 10 条的泄漏消掉（LSan 下跑一次真实请求）
 - [ ] 修第 6、7、8 条：`F_GETFL | O_NONBLOCK`、每轮重设 `timeval`、
       每轮重建 `fd_set`
-- [ ] 收应答改成 `(buf, len, cap)` + 2 倍增长，并用固定长度应答量拷贝字节数
+- [ ] 修第 16 条：`select` 返回 -1 单独判为失败（与第 4 条同一类，但需要一份
+      "让 select 出错"的输入，不比第 4 条的 RST 好造）
+- [ ] 收应答改成 `(buf, len, cap)` + 2 倍增长，并用固定长度应答量拷贝字节数，
+      同时补上 `bench`
 - [ ] 加超时：`connect` 用非阻塞 + `poll`，或 `SO_SNDTIMEO` / `SO_RCVTIMEO`
 - [ ] 端口改成参数、加 URL 解析（scheme / host / port / path）
 - [ ] 解析状态行与头部，认 `Content-Length` 与 chunked

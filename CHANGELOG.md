@@ -12,6 +12,46 @@
 
 ---
 
+## 2026-12-06
+
+### http-client（第二阶段第 2 天：拆出"拼请求"与"收应答"，请求字节与收尾行为第一次成为断言）
+
+昨天拆库只动了链接属性，报文逻辑还关在 `http_send_request` 里，用例控制不了它的输入。
+今天按优先级 2 把两段各提成一个函数，缺陷列表里第 3、4 条随之关闭——它们不是顺手
+修的，而是"给这个函数定返回值语义"就必然要做出的判断。
+
+- 新增 `http_build_request(host, resource, out, cap)`：两遍 `snprintf`，第一遍只问
+  长度、第二遍才写，`cap` 不够返回 -1 且**一个字节都不写进 `out`**。为什么必须先问
+  长度：`sprintf` 写越界的那一刻就已经是 C11 6.5.2.1p2 的未定义行为，事后检查救不
+  回来；而只写一遍的话，失败路径上 `out` 会被半截请求污染，"失败时不留痕迹"这条
+  契约就没法断言了。第 3 条因此关闭。
+- 新增 `http_collect_response(fd, **buf, *len)`：从 `http_send_request` 的 `while`
+  循环原样搬出，`recv` 返回 -1 单独判为失败（原来 `(size_t)-1` 会把长度回绕成 0，
+  `realloc(p, 0)` 释放并返回 NULL，紧接着 `strncat` 写 NULL——11-24 实测段错误的那条
+  路径）。第 4 条因此关闭。**没动的**：初始分配仍是 `malloc(sizeof(int))`（第 5 条）、
+  `timeval` / `fd_set` 仍不在循环里重建（第 7、8 条）、socket 仍不 `close`
+  （第 10 条）、`send` 的返回值仍不检查（第 11 条）——它们都不影响返回值语义。
+- `http_send_request` 退化成三步串联（解析 → 建连 → 拼 + 发 + 收），失败返回 NULL。
+  驱动因此多一个分支：打一行到 stderr、退出码 2。不能再把 NULL 交给 `printf` 的
+  `%s`——按 C11 7.21.6.1p8 那要求参数指向以 NUL 结尾的字符数组。
+- 新增 `tests/test_wire.c` 22 项，全部离线：请求字节与**手写**字面量逐字节比对
+  （含结尾 NUL、含 `Connection: close` 后面那个多出来的空行）、容量边界四项
+  （`cap` = 字节数 + 1 装得下 / = 字节数返回 -1 / 失败时不写 / `cap = 0`）、空指针
+  三项、第 3 条的正反例（5000 字符装不进 4096，4000 字符装得下）；收尾十项用回环上
+  自建的一对 TCP 描述符（`socket`/`bind`/`listen`/`connect`/`accept`，不 fork、
+  不起线程、不出网）：完整应答、对端零字节关闭、12288 字节分三轮以上、
+  对端 `SO_LINGER(1,0)` 关闭。
+- 新记第 16 条：`select` 返回 -1（EINTR / EBADF）与返回 0 走同一条 `break`，
+  于是"读失败"与"时间到"在返回值上分不开。拆出函数之前它只是循环里的一个 `break`，
+  现在它是公开函数的契约缺口。
+- 验证：默认与加严（十二个 `-W`）构建各 0 警告；`make test` **25 项**（3 + 22）
+  0 失败、`make check` 5 项、`make sanitize` 25 + 5 项无 ASan/UBSan 报告；
+  变异检验三处分别命中 2 / 5 / 崩溃（去掉 `len < 0` 守卫后 abort，
+  `free(): double free detected in tcache 2`，退出码 134）；回环端到端（临时副本
+  改 8080）请求字节与昨天逐字节相同、应答原样取回，对端 RST 时退出码 2 且 ASan 构建
+  同样干净；整仓 `SKIP=mysql-client` 构建 0 警告、`make test` **1020 项**、
+  check / sanitize / bench 全过；`git archive HEAD` 导出已提交树复验通过。
+
 ## 2026-12-05
 
 ### http-client（第二阶段第 1 天，窗口首日：拆成 `httpclient.h` + `libhttpclient.a` + 薄驱动）
