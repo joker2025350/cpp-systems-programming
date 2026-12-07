@@ -63,8 +63,16 @@
  * 域名 -> 点分十进制 IPv4 字符串。
  * gethostbyname 返回的 hostent 与 inet_ntoa 返回的字符串都在静态区里，
  * 下一次调用会覆盖（见 README 第 8 节第 14 条）。
+ *
+ * hostname 为 NULL 时直接返回 NULL（2026-12-07 加）。不设这一处，NULL 会原样交给
+ * gethostbyname：POSIX 没有规定它对无效名字的表现，glibc 2.35 上实测是 SIGSEGV
+ * （一个 3 行的 stub 直接调 `gethostbyname(NULL)`，退出码 139），崩在 libc 内部
+ * 处理主机名的那一段，不在本模块的代码里。返回值本来就表示"解析失败"，
+ * NULL 输入归到这一类。
  */
 char *http_host_to_ip(const char *hostname) {
+
+	if (hostname == NULL) return NULL;
 
 	struct hostent *host_entry = gethostbyname(hostname); //dns
 
@@ -81,8 +89,15 @@ char *http_host_to_ip(const char *hostname) {
 /*
  * 建一条到 ip:80 的 TCP 连接，成功后切成非阻塞并返回描述符。
  * socket() 的返回值没有检查，connect() 失败时描述符也不关（README 第 8 节 1、10 条）。
+ *
+ * ip 为 NULL 时返回 -1（2026-12-07 加）。这一处是本条缺陷的解引用点：inet_addr 的
+ * 形参按 POSIX 必须是"以 NUL 结尾的、标准点分十进制形式的字符串"，NULL 不是字符串，
+ * 进到函数体里就成了空指针解引用（实测崩在 strtoul）。它同时是公开函数，不能不设防——
+ * 只在 http_send_request 里拦，直接调用本函数的人仍然会崩。
  */
 int http_create_socket(char *ip) {
+
+	if (ip == NULL) return -1;
 
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);
 
@@ -209,6 +224,20 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len) {
 char * http_send_request(const char *hostname, const char *resource) {
 
 	char *ip = http_host_to_ip(hostname); //
+
+	/*
+	 * 第 2 条：解析失败时在这里终止。原来 ip 直接进 http_create_socket，
+	 * 落到 inet_addr(NULL) 上段错误（2026-12-07 之前实测，ASan 报在 inet_addr 内部）。
+	 *
+	 * 为什么不靠 http_create_socket 返回的 -1：那条 -1 在本函数里没人看（第 1 条：
+	 * socket / connect 的失败仍被当成描述符用），于是失败会一路传到 send(-1) 与
+	 * http_collect_response(-1, ...)，最后返回一块空字符串——比崩更难受，因为
+	 * 调用方看到的是"成功但应答为空"。失败必须在这个路口就表达成 NULL。
+	 */
+	if (ip == NULL) {
+		return NULL;
+	}
+
 	int sockfd = http_create_socket(ip);
 
 	char buffer[BUFFER_SIZE] = {0};

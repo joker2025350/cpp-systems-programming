@@ -56,11 +56,12 @@
  * "按名字查 IPv4 地址"，只认 A 记录；后者把 32 位地址写成 "a.b.c.d"。
  *
  * 返回：成功时指向**静态存储**的字符串，下一次调用任何 gethostbyname / inet_ntoa
- * 都会覆盖它；解析失败返回 NULL。
+ * 都会覆盖它；解析失败返回 NULL，hostname 为 NULL 也返回 NULL（2026-12-07 起，
+ * 不再把 NULL 交给 gethostbyname）。
  *
- * 缺陷：返回 NULL 时调用方不做检查，直接把 NULL 传给 http_create_socket，
- * 落到 inet_addr(NULL) 上崩溃（第 2 条，已实测）。另外只取 h_addr_list[0]，
- * 多地址的主机名不会回退到第二个（第 15 条），也不看 h_addrtype 是否为 AF_INET。
+ * 缺陷：只取 h_addr_list[0]，多地址的主机名不会回退到第二个（第 15 条），
+ * 也不看 h_addrtype 是否为 AF_INET。第 2 条（NULL 一路传到 inet_addr）2026-12-07
+ * 已关闭——三个入口各自在解引用之前拦住，见 README 第 7 节。
  */
 char *http_host_to_ip(const char *hostname);
 
@@ -68,7 +69,10 @@ char *http_host_to_ip(const char *hostname);
  * 建一条到 ip:80 的 TCP 连接，成功后把文件状态标志设成 O_NONBLOCK 并返回描述符。
  *
  * 形参没有 const，是照搬原文的签名：函数体只读它（`inet_addr` 的形参本就是
- * const char *）。改 const 属于接下来"换成 inet_pton"那一步，单独做。
+ * const char *）。改 const 与"换成 inet_pton"是同一批工作，还没做。
+ *
+ * ip 为 NULL 时返回 -1（2026-12-07 起）。这是第 2 条的解引用点：POSIX 对 `inet_addr`
+ * 的规定是形参为"标准点分十进制形式的字符串"，NULL 连字符串都不是。
  *
  * 缺陷：socket() 的返回值不检查，失败时 -1 被当描述符继续用（第 1 条）；
  * connect() 失败的分支不关描述符（第 10 条）；connect 是阻塞的，没有超时（第 9 条）；
@@ -96,8 +100,8 @@ int http_create_socket(char *ip);
  * 一个可断言的返回值，缺陷 3 随之关闭。
  *
  * 前提条件：hostname 与 resource 都是以 NUL 结尾的有效字符串（可以为空串）。
- * 传 NULL 返回 -1，但这不是"上游没检查"的替代品——`http_host_to_ip` 返回 NULL
- * 那条路仍然先崩在 `inet_addr` 里（第 2 条）。
+ * 传 NULL 返回 -1，但这不是"上游没检查"的替代品——本函数与名字解析之间隔着
+ * `http_send_request`，那一层自己也要拦（第 2 条，2026-12-07 已关闭）。
  */
 int http_build_request(const char *hostname, const char *resource,
                        char *out, size_t cap);
@@ -131,12 +135,13 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len);
  * 在这个函数里，"发一个请求"因此没有第一手的行为可断言——它的价值只在于把三步
  * 串起来，用例要断言的东西在另外三个函数上。
  *
- * 返回：调用方负责 free；失败返回 NULL。socket 仍然不关闭（第 10 条），所以
- * 每次成功调用泄漏一个描述符。
+ * 返回：调用方负责 free；失败返回 NULL。名字解析失败（第 2 条）与拼请求装不下
+ * （第 3 条）都在这里表达成 NULL。socket 仍然不关闭（第 10 条），所以每次成功调用
+ * 泄漏一个描述符。
  *
- * 缺陷：send 的返回值不检查，短写会丢字节（第 11 条）；`http_host_to_ip` 返回
- * NULL 时仍然先崩在 `inet_addr`（第 2 条）；`malloc(sizeof(int))` 的初值（第 5 条，
- * 现在在 `http_collect_response` 里）。
+ * 缺陷：send 的返回值不检查，短写会丢字节（第 11 条）；`http_create_socket` 返回
+ * -1（socket / connect 失败）时本函数不检查，-1 会被当成描述符继续用（第 1 条）；
+ * `malloc(sizeof(int))` 的初值（第 5 条，现在在 `http_collect_response` 里）。
  */
 char *http_send_request(const char *hostname, const char *resource);
 

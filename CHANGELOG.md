@@ -12,6 +12,48 @@
 
 ---
 
+## 2026-12-07
+
+### http-client（第二阶段第 3 天：关掉第 2 条——空指针在三个入口上终止，进程不再崩）
+
+第 2 条是"`gethostbyname` 返回 NULL 时不终止"，从 11-24 入库起就是全模块唯一还能让
+进程崩的一条。今天只做这一条，动的是三处 `if`，但三处拦的是三条不同的路径，缺任何
+一处都还剩一条路能把 `NULL` 送到解引用上。
+
+- `http_host_to_ip`：`hostname == NULL` 直接返回 NULL。不设它，`NULL` 原样进
+  `gethostbyname`——POSIX 没有规定它对无效名字的表现，glibc 2.35 实测 SIGSEGV
+  （3 行 stub 直接调 `gethostbyname(NULL)`，退出码 139）。源码注释原先写着
+  "glibc 内部先判 NULL 再返回 NULL"，是凭印象写的，已按实测改正。
+- `http_create_socket`：`ip == NULL` 返回 -1。这是原始崩溃点，也是公开函数；
+  只在组合层拦的话，直接调用它的人仍然崩在 `inet_addr` 里（`POSIX` 给 `inet_addr`
+  规定的输入是"标准点分十进制形式的字符串"，NULL 连字符串都不是）。
+- `http_send_request`：拿不到地址就返回 NULL。不能靠 `http_create_socket` 的 -1：
+  那条 -1 在本函数里没人看（第 1 条未修），于是失败会一路走到 `send(-1)` 与
+  `http_collect_response(-1, ...)`，最后返回一块**内容为空**的字符串——调用方看到
+  "成功但应答为空"，比崩更难查。第 1 条与第 2 条的实际耦合点就在这里。
+- 用例：`tests/test_api.c` 3 → 7 项。两项直接调入口；第三项用**空串**主机名而不用
+  NULL（用 NULL 的话 `http_build_request` 自己的检查先返回 -1，`ip` 守卫根本走不到，
+  用例会因为别的原因假绿——变异检验第一次就是这么骗过去的）；第四项只钉
+  "NULL 进、NULL 出、不崩"这条契约，注释里写明它不覆盖守卫。空串在解析器里本地失败
+  （实测 5 ms、`h_errno = 3`、`strace -e trace=network` 里没有 `AF_INET` socket），
+  四项因此都不出网。
+- 顺带把 `http_build_request` 与 `http_collect_response` 补进参数契约：第 5 节写着
+  "12-06 又加了两个新函数进去"，而 `test_api.c` 里一直只有三个指针，这句话此前是假的。
+
+验证：默认与加严（十二个 `-W`，含 `-Wsign-conversion`、`-Wpedantic`、`-Wcast-qual`）
+构建各 0 警告；`make test` **29 项**（7 + 22）0 失败、`make check` 5 项、
+`make sanitize` 29 + 5 项无 ASan/UBSan 报告；真实域名 `nonexistent.invalid`
+从退出码 139（ASan 报 `SEGV` 在 `inet_addr`）变成退出码 2，ASan 构建同样干净；
+整仓 `SKIP=mysql-client` 构建 0 警告、`make test` **1024 项**、check / sanitize 全过。
+
+变异三处，全部被抓住，**但没有一条表现为 FAIL**：删组合层守卫 → 退出码 134
+（`-1` 被当描述符送进 `FD_SET`，`1UL << (-1 % 64)` 是负移位，C11 6.5.7p3 定义为
+未定义行为；UBSan 报 `shift exponent -1 is negative`，fortify 版 `__chk_fail` 终止），
+删另两处守卫 → 段错误。判变异只看有没有 `FAIL`，这一天会得出"三处守卫都没被测到"
+的反向结论——这条与 12-06 那次 `abort` 的教训是同一个。
+
+---
+
 ## 2026-12-06
 
 ### http-client（第二阶段第 2 天：拆出"拼请求"与"收应答"，请求字节与收尾行为第一次成为断言）

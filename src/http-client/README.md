@@ -5,10 +5,11 @@
 `D:\7. http客户端请求\code\httprequest.c`（2019 年的课程示例）。
 
 2026-11-24 入库（单文件程序），2026-12-05 拆成库，2026-12-06 把"拼请求"与
-"收应答"各提成一个函数。当前状态一句话：**`httpclient.h` 暴露五个函数，
-`main.c` 只链接 `libhttpclient.a`；请求字节与应答收尾第一次有了能离线断言的入口，
-16 条已知缺陷里第 3、4 条已修，其余照旧**（第 8 节）。第二阶段窗口是
-2026-12-05 ~ 2026-12-12，按第 9 节的顺序逐日推进。
+"收应答"各提成一个函数，2026-12-07 关掉最后一条会让进程崩的缺陷。当前状态一句话：
+**`httpclient.h` 暴露五个函数，`main.c` 只链接 `libhttpclient.a`；请求字节、
+应答收尾、名字解析失败这三件事都有能离线断言的入口，16 条已知缺陷里第 2、3、4 条
+已修，其余照旧**（第 8 节）。第二阶段窗口是 2026-12-05 ~ 2026-12-12，
+按第 9 节的顺序逐日推进。
 
 ## 目录结构
 
@@ -21,7 +22,7 @@ src/http-client/
 │   ├── httpclient.c         实现：域名解析、连接建立、拼请求、收应答，不含 main
 │   └── main.c               薄驱动：看参数、调库、把应答打到 stdout
 └── tests/
-    ├── test_api.c           3 项：签名契约与名字解析（链接 libhttpclient.a）
+    ├── test_api.c           7 项：签名契约、名字解析、三处 NULL/解析失败（链接 libhttpclient.a）
     ├── test_wire.c          22 项：请求字节逐字节、容量边界、收尾行为（回环 TCP）
     └── smoke.sh             5 项：命令行行为（缺参数、退出码、无输出）
 ```
@@ -44,7 +45,9 @@ src/http-client/
 `http_send_request` 内部：前者是一行 `sprintf`，后者是一个 `while` 循环。没有这两个
 入口，"请求拼得对不对"与"应答收得对不对"都只能连真实网络碰运气，第 8 节里第 1、3、
 4、5、11、13 条因此在拆分之前写不成断言。12-06 补上之后，第 3、4 条随之关闭
-（理由见第 7 节），其余四条仍然开着。
+（理由见第 7 节），其余四条仍然开着。12-07 关掉第 2 条：`NULL` 与"解析失败"在三个
+入口上都只产生返回值（`NULL` / `-1` / `NULL`），不再有哪条路能把空指针送到
+`inet_addr` 里。
 
 有两条约定是从实现里读出来、而不是设计出来的，用之前必须知道：
 
@@ -114,7 +117,7 @@ cd src/http-client
 make              # 静态库 bin/libhttpclient.a + 命令行 bin/http-client
 make lib          # 只建库
 make cli          # 只建命令行（链接 libhttpclient.a，不重编模块源码）
-make test         # test_api + test_wire（3 + 22 项，进程内，回环 TCP，不出网）
+make test         # test_api + test_wire（7 + 22 项，进程内，回环 TCP，不出网）
 make check        # tests/smoke.sh（5 项，命令行行为）
 make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
 make bench        # 暂无吞吐可量，打印原因
@@ -146,27 +149,43 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 
 ## 测试与验证
 
-环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-06
-的复测结果；11-24 入库那次只有 `smoke.sh` 的 5 项，12-05 拆库后是 3 + 5 项。
+环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-07
+的复测结果；11-24 入库那次只有 `smoke.sh` 的 5 项，12-05 拆库后是 3 + 5 项，
+12-06 是 25 项，12-07 起是 29 项。
 
 | 项目 | 结果 |
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
-| 加严构建 | 0 条警告（在默认三项之上再加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`，合计十二个 `-W`） |
-| `make test` | **25 项**，0 失败（`tests/test_api.c` 3 项 + `tests/test_wire.c` 22 项，都只链接 `libhttpclient.a`） |
+| 加严构建 | 0 条警告（在默认三项之上再加 `-Wsign-conversion -Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`，合计十二个 `-W`） |
+| `make test` | **29 项**，0 失败（`tests/test_api.c` 7 项 + `tests/test_wire.c` 22 项，都只链接 `libhttpclient.a`） |
 | `make check` | **5 项**，0 失败（`tests/smoke.sh`） |
-| `make sanitize` | 0 条警告，25 + 5 项全过，无 ASan/UBSan 报告 |
+| `make sanitize` | 0 条警告，29 + 5 项全过，无 ASan/UBSan 报告 |
 | 库的符号 | `nm -g --defined-only bin/libhttpclient.a` 恰好五个 `T`：`http_host_to_ip` / `http_create_socket` / `http_build_request` / `http_collect_response` / `http_send_request`；`nm -u` 里没有本模块自己的符号 |
-| 变异检验 | 三处变异分别命中 2 / 5 / 崩溃：`cap` 边界 `>=` 改 `>` 命中 2 项，`*out_len` 除以 2 命中 5 项，去掉 `len < 0` 那条守卫则进程直接 abort（`free(): double free detected in tcache 2`，退出码 134） |
+| 变异检验（12-06） | 三处变异分别命中 2 / 5 / 崩溃：`cap` 边界 `>=` 改 `>` 命中 2 项，`*out_len` 除以 2 命中 5 项，去掉 `len < 0` 那条守卫则进程直接 abort（`free(): double free detected in tcache 2`，退出码 134） |
+| 变异检验（12-07） | 三处 NULL 守卫逐个删掉，三处都被抓住，但**没有一条表现为 FAIL**：删 `http_send_request` 的 `ip` 守卫 → 退出码 134（`-1` 被当描述符送进 `FD_SET`，`1UL << (-1 % 64)` 是负移位，UBSan 报 `shift exponent -1 is negative`，fortify 版 `__chk_fail` 终止）；删 `http_create_socket` 的 `ip` 守卫 → 段错误（`inet_addr(NULL)`）；删 `http_host_to_ip` 的 `hostname` 守卫 → 段错误（`gethostbyname(NULL)` 在 glibc 内部解引用） |
 | 真实请求（回环） | 临时副本把端口从 80 改成 8080（其余逐字节相同）：假服务器收到的仍是 `GET /doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\r\n`，回一份 `Content-Length: 5` 的应答，客户端原样取回 |
 | 对端 RST（回环） | 同一条临时副本，假服务器 accept 后 `SO_LINGER(1,0)` 关闭：默认构建与 ASan 构建都以退出码 2 结束、stderr 一行说明，不再崩溃——11-24 在这一条上段错误 |
-| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` 1020 项、`make check` / `make sanitize` / `make bench` 全过 |
+| 解析失败（真实域名） | `./bin/http-client nonexistent.invalid /`：12-07 之前退出码 139（ASan 报 `SEGV` 在 `inet_addr`），现在是退出码 2 加 stderr 一行，ASan 构建同样干净 |
+| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` 1024 项、`make check` / `make sanitize` / `make bench` 全过 |
 
-**这 30 项各自钉住什么。** `test_api` 三件事：三个函数的签名契约（写进显式类型的
-函数指针里，漂移就编不过，12-06 又加了两个新函数进去）、`localhost` 经 `/etc/hosts`
-解析成 `127.0.0.1`、以及"两次调用共用一块静态缓冲区"（第 14 条的可观测形式）。
+**这 29 项各自钉住什么。** `test_api` 七项：五个函数的签名契约（写进显式类型的
+函数指针里，漂移就编不过；`http_build_request` 与 `http_collect_response` 12-07 才
+补进这组契约）、`localhost` 经 `/etc/hosts` 解析成 `127.0.0.1`、"两次调用共用一块
+静态缓冲区"（第 14 条的可观测形式）、以及第 2 条的四项空输入（见下）。
 它是本模块唯一碰 NSS 的路径：glibc 的 NSS 顺序里 files 在 dns 之前，`localhost`
 不会发出查询。
+
+第 2 条那四项的输入各不相同，因为"NULL 不崩"和"解析失败不崩"是两件事：
+
+- `http_host_to_ip(NULL)`、`http_create_socket(NULL)` 两项钉的是两个解引用点的守卫。
+- `http_send_request("", "/")` 钉的是组合层那处守卫，输入的**空串而不是 NULL**——
+  用 NULL 的话 `http_build_request` 自己的检查先返回 -1，这条路根本走不到 `ip == NULL`，
+  用例会因为别的原因通过（12-07 的变异检验第一次就是这么假绿的）。空串在解析器里
+  本地失败：实测 5 ms 返回 NULL、`h_errno = 3`，`strace -e trace=network` 里连一个
+  `AF_INET` socket 都没有。
+- `http_send_request(NULL, "/")` 只钉"NULL 进、NULL 出、不崩"这条契约；它不覆盖
+  `ip` 守卫（变异检验里删掉守卫这一项照样通过），文档里就按这个写，不冒充。
+
 
 `test_wire` 22 项分两组：
 
@@ -189,7 +208,7 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 会被同时关掉的描述符，会掩盖真正要测的东西。这三条都只记在已知局限里，不假装测过。
 
 下面两条是 2026-11-24 入库时复现的，也是 `/tmp` 里的临时副本，仓库源码没改；
-文件路径与行号是当时的（那个文件 12-05 已拆成 `src/httpclient.c`）：
+文件路径与行号是当时的（那个文件 12-05 已拆成 `src/httpclient.c`）。**两条现在都已修**：
 
 **一、域名解析失败时直接段错误。** 把主机名换成一个不存在的域名，`gethostbyname`
 返回 NULL，`http_create_socket` 拿这个 NULL 去喂 `inet_addr`：
@@ -197,14 +216,29 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 ```
 $ ./bin/sanitize/http-client nonexistent.invalid /
 AddressSanitizer: SEGV on unknown address 0x000000000000
+    #0 (/lib/x86_64-linux-gnu/libc.so.6+0x147cad)
     #1 inet_addr
-    #2 http_create_socket src/httprequest.c:84
-    #3 http_send_request  src/httprequest.c:103
+    #2 http_create_socket src/httpclient.c:92
+    #3 http_send_request  src/httpclient.c:212
 ```
 
 对应第 8 节第 2 条。`inet_addr`（POSIX 对 `inet_addr` 的说明、glibc 的实现）要求
 参数是有效的以 NUL 结尾的字符串，传 NULL 是未定义行为，实际落在 `strtoul` 里解引用
-空指针。
+空指针。上面这份 trace 是 2026-12-07 动手之前又跑了一遍的（源文件已改名，
+`bin/sanitize/` 下那份构建里没有 `-U_FORTIFY_SOURCE`，行号与 11-24 不同）。
+
+**这条 12-07 已修。** 同一条命令现在以退出码 2 结束，ASan 构建同样干净：
+
+```
+$ ./bin/http-client nonexistent.invalid / ; echo $?
+http-client: 请求失败（域名解析、连接、缓冲区或对端异常）      # stderr
+2
+```
+
+修法是三处守卫，各自钉在"空指针会被解引用"的那个函数入口上，理由与验法见第 7 节
+12-07 那一条。另外两处也实测过：`gethostbyname(NULL)` 在 glibc 2.35 上直接
+SIGSEGV（一个 3 行 stub，退出码 139），所以 `http_host_to_ip` 那个 NULL 检查不是
+防御性装饰，去掉它用例立刻以崩溃告终。
 
 **二、对端用 RST 断开时也段错误，而且机制完全不同。** 用一个 accept 之后立刻
 `SO_LINGER(1,0)` 关闭的假服务器，让 `recv` 返回 -1 / ECONNRESET 而不是 0：
@@ -251,6 +285,40 @@ ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` �
 `make bench` 目前只打印这段原因，不留空目标，也不假装量过。
 
 ## 实现记录
+
+### 2026-12-07 关掉第 2 条：空指针在三个入口上终止（第二阶段第 3 天）
+
+一天只动这一条。改动是三处 `if`，但它们不是同一个判断抄三遍——三处拦的是三条不同的
+路径，缺任何一处都还有一条路能把 `NULL` 送到解引用上：
+
+| 位置 | 守卫 | 不设它会怎样（都是实测，不是推断） |
+|---|---|---|
+| `http_host_to_ip` | `hostname == NULL` → 返回 NULL | `gethostbyname(NULL)` 在 glibc 2.35 上 SIGSEGV（3 行 stub 实测退出码 139）。POSIX 没有规定它对无效名字的表现，所以这不能算"上游的错" |
+| `http_create_socket` | `ip == NULL` → 返回 -1 | `inet_addr(NULL)` 落进 `strtoul` 解引用空指针（ASan 报 `SEGV` 在 `inet_addr`，见第 5 节）。这是第 2 条的原始崩溃点，也是公开函数——只在组合层拦，直接调用它的人仍然崩 |
+| `http_send_request` | `ip == NULL` → 返回 NULL | 解析失败时 `-1` 会被当描述符继续用：`send(-1)` 失败、`http_collect_response(-1, ...)` 里 `FD_SET(-1, ...)` 的 `1UL << (-1 % 64)` 是负移位（C11 6.5.7p3：移位量为负是未定义行为），随后返回一块**内容为空**的字符串。调用方看到的是"成功但应答为空"，比崩更难查 |
+
+第三处为什么不能省：`http_create_socket` 返回的 -1 在 `http_send_request` 里没有人看
+（第 1 条还没修），所以失败不会自己变成 NULL。这也是第 1 条与第 2 条的实际耦合点——
+第 1 条一天不修，组合层就必须自己判空。
+
+用例加在 `tests/test_api.c`，3 项变 7 项。两项直接调入口，第三项用**空串**主机名，
+不用 NULL：用 NULL 的话 `http_build_request` 自己的 NULL 检查先返回 -1，`ip` 守卫
+根本走不到，用例会因为别的原因通过。空串在解析器里本地失败（5 ms、`h_errno = 3`、
+`strace -e trace=network` 里没有 `AF_INET` socket），所以这一项仍然离线。第四项
+（`http_send_request(NULL, ...)`）只钉契约，不冒充覆盖守卫，注释里写明。
+
+变异检验三处，全部被抓住，**但没有一条表现为 FAIL**——都是崩溃：删组合层守卫 →
+exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
+`shift exponent -1 is negative`）；删另两处 → 段错误。判变异只看有没有 `FAIL` 的话，
+这一天会得出"三处守卫都没被测到"的反向结论。
+
+顺带纠了两处文档/代码不一致，两处都是做这一条时才露出来的：
+
+- `test_api.c` 的签名契约**只有三个函数**，而第 5 节写着"12-06 又加了两个新函数进去"。
+  今天把 `http_build_request` 与 `http_collect_response` 的指针补进契约，那句话才成立
+  （改写成 12-07 补进）。
+- 源码注释原先写"glibc 2.35 内部先判 NULL 再返回 NULL"。实测是 SIGSEGV，
+  `gethostbyname(NULL)` 没有任何 NULL 检查。凭印象写实现细节，写错了连依据都是假的。
 
 ### 2026-12-06 拆出"拼请求"与"收应答"（第二阶段第 2 天）
 
@@ -326,8 +394,8 @@ ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` �
 
 编号**不重排**：源码注释、头文件与提交信息里都写着"第 N 条"，改编号会让它们指向
 错条目。修掉的条目留在原位、划掉标题、写明修法日期与验法，指向第 7 节。
-现在 16 条里第 3、4 条已关闭（2026-12-06），第一条组的另外三条与第二、三组整体
-仍然开着。
+现在 16 条里第 2、3、4 条已关闭（12-06 关 3、4，12-07 关 2），第一条组只剩第 1、5 条，
+第二、三组整体仍然开着。
 
 **会崩 / 会写坏内存**
 
@@ -335,10 +403,19 @@ ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` �
    并置 `errno`），代码把 -1 当描述符继续用：`connect(-1, ...)` 得到 EBADF，
    于是"描述符耗尽"这件事被伪装成"连不上服务器"，`fcntl(-1, ...)` 同样失败、
    同样不检查。
-2. **`gethostbyname` 返回 NULL 时不终止。** `http_host_to_ip` 返回 NULL，
-   `http_create_socket(NULL)` 到 `inet_addr(NULL)` 解引用空指针。**已实测崩**
-   （第 5 节），ASan 报在 `inet_addr` 内部。依据：`inet_addr` 的参数必须是有效的
-   以 NUL 结尾的字符串。
+2. ~~**`gethostbyname` 返回 NULL 时不终止。**~~ **已修 2026-12-07**：三处守卫，
+   分别挡在 `gethostbyname` 之前（`hostname == NULL`）、`inet_addr` 之前
+   （`ip == NULL`）与组合层（`http_send_request` 拿不到地址就返回 NULL），
+   理由与每条路径不设防时的实测表现见第 7 节。
+   修之前的形态：`http_host_to_ip` 返回 NULL，`http_create_socket(NULL)` 到
+   `inet_addr(NULL)` 解引用空指针，**已实测崩**（第 5 节），ASan 报在 `inet_addr`
+   内部。依据：`inet_addr` 的参数必须是有效的以 NUL 结尾的字符串——POSIX 给
+   `inet_addr` 规定的输入就是"标准点分十进制形式的字符串"，NULL 连字符串都不是；
+   而 `gethostbyname(NULL)` 在 glibc 2.35 上直接 SIGSEGV（实测退出码 139），
+   所以两处空指针都不是"库会替我挡住"的那种。
+   验法：`test_api` 的四项空输入（`http_host_to_ip(NULL)`、`http_create_socket(NULL)`、
+   空串主机名走完解析失败、`http_send_request(NULL, ...)`）+ 一次真实域名
+   （`nonexistent.invalid`）的端到端：修复前退出码 139，修复后 2。
 3. ~~**`sprintf` 拼请求没有长度上界。**~~ **已修 2026-12-06**，改法是
    `http_build_request` 先问长度再写，`cap` 不够返回 -1 且不写一个字节（第 7 节）。
    留在这里是为了编号不重排——源码、头文件与提交信息里都写着"第 N 条"。
@@ -415,8 +492,10 @@ ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` �
 - [x] 拆成 `include/httpclient.h` + `libhttpclient.a` + 薄驱动（第一件，2026-12-05）
 - [x] 把"拼请求"与"收应答"各暴露成一个函数，补固定输入的用例（2026-12-06；
       连带关闭第 3、4 条）
-- [ ] 修第 2 条（`gethostbyname` 返回 NULL 时终止）：可稳定复现，且它是唯一
-      还能让进程崩的一条；修完 `test_api` 的签名契约那三项要加一组空输入
+- [x] 修第 2 条（`gethostbyname` 返回 NULL 时终止）：三处守卫 + `test_api` 四项空输入
+      （2026-12-07）。剩下一条要连带修的还没做：第 1 条不修，组合层就必须自己判空
+- [ ] 修第 1 条：`socket()` / `connect()` 的 -1 不再被当描述符用（第 2 条的守卫因此
+      可以退化成"只在解引用点拦"）
 - [ ] 修第 5 条：初值改成 `malloc(1)` + `result[0] = '\0'`
 - [ ] 加 `close`，把第 10 条的泄漏消掉（LSan 下跑一次真实请求）
 - [ ] 修第 6、7、8 条：`F_GETFL | O_NONBLOCK`、每轮重设 `timeval`、
