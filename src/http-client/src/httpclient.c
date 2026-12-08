@@ -41,6 +41,7 @@
 
 #include <netdb.h>
 #include <fcntl.h>
+#include <errno.h>
 
 
 #define HTTP_VERSION		"HTTP/1.1"
@@ -88,7 +89,14 @@ char *http_host_to_ip(const char *hostname) {
 
 /*
  * 建一条到 ip:80 的 TCP 连接，成功后切成非阻塞并返回描述符。
- * socket() 的返回值没有检查，connect() 失败时描述符也不关（README 第 8 节 1、10 条）。
+ *
+ * 失败一律返回 -1，`errno` 保留失败原因（2026-12-08）：
+ *   - `socket()` 失败：POSIX 规定它返回 -1 并置 errno（EMFILE / ENFILE / EAFNOSUPPORT
+ *     等），此时直接返回，不再往下走。原来没有这一行，-1 会进 `connect`，得到 EBADF，
+ *     于是"描述符耗尽"被伪装成"描述符非法"，真正的原因被覆盖掉。
+ *   - `connect()` 失败：描述符在这里关掉（原来不关，是第 10 条的一半）。
+ *     关之前先存 errno、关之后写回：POSIX 允许 `close` 在失败时改写 errno，
+ *     状态是"连接失败"这件事不能被 `close` 的副作用冲掉。
  *
  * ip 为 NULL 时返回 -1（2026-12-07 加）。这一处是本条缺陷的解引用点：inet_addr 的
  * 形参按 POSIX 必须是"以 NUL 结尾的、标准点分十进制形式的字符串"，NULL 不是字符串，
@@ -100,6 +108,7 @@ int http_create_socket(char *ip) {
 	if (ip == NULL) return -1;
 
 	int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+	if (sockfd < 0) return -1;
 
 	struct sockaddr_in sin = {0};
 	sin.sin_family = AF_INET;
@@ -107,6 +116,9 @@ int http_create_socket(char *ip) {
 	sin.sin_addr.s_addr = inet_addr(ip);
 
 	if (0 != connect(sockfd, (struct sockaddr*)&sin, (socklen_t)sizeof(struct sockaddr_in))) {
+		int saved = errno;
+		close(sockfd);
+		errno = saved;
 		return -1;
 	}
 
@@ -219,30 +231,37 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len) {
 
 /*
  * 发一个 GET 请求，把应答原样收进堆上的字符串返回。
- * 调用方负责 free；没有 close(sockfd)，描述符在这里泄漏（README 第 8 节第 10 条）。
+ * 调用方负责 free。描述符在返回之前关掉（2026-12-08，第 10 条）。
+ *
+ * 三条失败路径各关一次，成功路径也关一次——一共四处，写成"拿不到就返回、
+ * 其余都落到末尾"会漏掉中间那两条，所以干脆每一条出口自己关。
  */
 char * http_send_request(const char *hostname, const char *resource) {
 
 	char *ip = http_host_to_ip(hostname); //
 
 	/*
-	 * 第 2 条：解析失败时在这里终止。原来 ip 直接进 http_create_socket，
-	 * 落到 inet_addr(NULL) 上段错误（2026-12-07 之前实测，ASan 报在 inet_addr 内部）。
+	 * 第 1 条（2026-12-08 关闭）：这里看 http_create_socket 的返回值。
 	 *
-	 * 为什么不靠 http_create_socket 返回的 -1：那条 -1 在本函数里没人看（第 1 条：
-	 * socket / connect 的失败仍被当成描述符用），于是失败会一路传到 send(-1) 与
-	 * http_collect_response(-1, ...)，最后返回一块空字符串——比崩更难受，因为
-	 * 调用方看到的是"成功但应答为空"。失败必须在这个路口就表达成 NULL。
+	 * 原来这处判的是 `ip == NULL`（12-07 加的），理由是"create_socket 的 -1 在本函数
+	 * 里没人看"。第 1 条修完之后那条理由不成立：socket() / connect() 的失败现在都以
+	 * -1 落到这里，判一次就够，不必在两层各判一次同一个条件。`ip` 为 NULL 时仍然走
+	 * 这条路——`http_create_socket` 自己的 NULL 守卫会立刻返回 -1，不发任何系统调用。
+	 *
+	 * 不判会怎样（12-07 的变异检验里实测过）：-1 被当描述符送进 send 与
+	 * `http_collect_response`，后者 `FD_SET(-1, ...)` 里 `1UL << (-1 % 64)` 是负移位
+	 * （C11 6.5.7p3：移位量为负是未定义行为），最后返回一块内容为空的字符串——
+	 * 调用方看到"成功但应答为空"，比崩更难查。
 	 */
-	if (ip == NULL) {
+	int sockfd = http_create_socket(ip);
+	if (sockfd < 0) {
 		return NULL;
 	}
-
-	int sockfd = http_create_socket(ip);
 
 	char buffer[BUFFER_SIZE] = {0};
 	int n = http_build_request(hostname, resource, buffer, sizeof buffer);
 	if (n < 0) {
+		close(sockfd);
 		return NULL;
 	}
 
@@ -251,7 +270,15 @@ char * http_send_request(const char *hostname, const char *resource) {
 	char *result = NULL;
 	size_t len = 0;
 
-	if (http_collect_response(sockfd, &result, &len) != 0) {
+	int rc = http_collect_response(sockfd, &result, &len);
+
+	/*
+	 * 先关再判：成功与失败两条路都要关，而失败时 `result` 已被
+	 * `http_collect_response` 置 NULL（它的失败契约），没有别的东西要收尾。
+	 */
+	close(sockfd);
+
+	if (rc != 0) {
 		return NULL;
 	}
 

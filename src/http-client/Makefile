@@ -5,7 +5,7 @@
 #   make            构建静态库与命令行工具（默认）
 #   make lib        只构建静态库 bin/libhttpclient.a
 #   make cli        只构建命令行工具 bin/http-client
-#   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为，链接 libhttpclient.a）
+#   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为 / 描述符，链接 libhttpclient.a）
 #   make check      跑命令行行为检查（缺参数、退出码、输出）
 #   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
 #   make bench      暂无可量的吞吐，打印原因后正常退出
@@ -44,6 +44,7 @@ LIB      := $(OUT)/libhttpclient.a
 CLI      := $(OUT)/http-client
 TESTAPI  := $(OUT)/test_api
 TESTWIRE := $(OUT)/test_wire
+TESTFD   := $(OUT)/test_fd
 
 LIB_OBJ  := $(OUT)/httpclient.o
 CLI_OBJ  := $(OUT)/main.o
@@ -79,11 +80,20 @@ $(TESTAPI): tests/test_api.c $(LIB) | $(OUT)
 $(TESTWIRE): tests/test_wire.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
 
-test: $(TESTAPI) $(TESTWIRE)
+# test_fd 数 /proc/self/fd、压 RLIMIT_NOFILE（<sys/resource.h>）、开 /dev/null。
+# 这三样在 glibc 2.35 上不需要 feature test macro：/proc 是直接读目录，
+# getrlimit / setrlimit 由 <sys/resource.h> 无条件声明（2026-12-08 实测，
+# 与库本身一样不给宏，所以三个测试二进制共用同一套 CPPFLAGS）。
+$(TESTFD): tests/test_fd.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
+
+test: $(TESTAPI) $(TESTWIRE) $(TESTFD)
 	@echo
 	@$(TESTAPI)
 	@echo
 	@$(TESTWIRE)
+	@echo
+	@$(TESTFD)
 
 check: $(CLI)
 	@sh tests/smoke.sh $(CLI)
@@ -94,11 +104,13 @@ sanitize:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitize \
 		CFLAGS='$(CFLAGS) $(SAN_FLAGS)' sanitize-run
 
-sanitize-run: all $(TESTAPI) $(TESTWIRE)
+sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD)
 	@echo "\n--- 接口与名字解析用例（ASan + UBSan）---"
 	@$(TESTAPI)
 	@echo "\n--- 请求字节与收尾行为用例（ASan + UBSan）---"
 	@$(TESTWIRE)
+	@echo "\n--- 描述符与 errno 用例（ASan + UBSan）---"
+	@$(TESTFD)
 	@echo "\n--- 命令行行为（ASan + UBSan）---"
 	@sh tests/smoke.sh $(CLI)
 

@@ -5,11 +5,12 @@
 `D:\7. http客户端请求\code\httprequest.c`（2019 年的课程示例）。
 
 2026-11-24 入库（单文件程序），2026-12-05 拆成库，2026-12-06 把"拼请求"与
-"收应答"各提成一个函数，2026-12-07 关掉最后一条会让进程崩的缺陷。当前状态一句话：
+"收应答"各提成一个函数，2026-12-07 关掉最后一条会让进程崩的缺陷，2026-12-08 把
+"失败"在连接这一层表达清楚并消掉描述符泄漏。当前状态一句话：
 **`httpclient.h` 暴露五个函数，`main.c` 只链接 `libhttpclient.a`；请求字节、
-应答收尾、名字解析失败这三件事都有能离线断言的入口，16 条已知缺陷里第 2、3、4 条
-已修，其余照旧**（第 8 节）。第二阶段窗口是 2026-12-05 ~ 2026-12-12，
-按第 9 节的顺序逐日推进。
+应答收尾、名字解析失败、连接失败的 errno、描述符有没有还回去，这五件事都有能离线
+断言的入口，16 条已知缺陷里第 1、2、3、4、10 条已修，其余照旧**（第 8 节）。
+第二阶段窗口是 2026-12-05 ~ 2026-12-12，按第 9 节的顺序逐日推进。
 
 ## 目录结构
 
@@ -24,6 +25,7 @@ src/http-client/
 └── tests/
     ├── test_api.c           7 项：签名契约、名字解析、三处 NULL/解析失败（链接 libhttpclient.a）
     ├── test_wire.c          22 项：请求字节逐字节、容量边界、收尾行为（回环 TCP）
+    ├── test_fd.c            8 项：失败后描述符数不变、EMFILE 时 errno 未被覆盖（/proc/self/fd）
     └── smoke.sh             5 项：命令行行为（缺参数、退出码、无输出）
 ```
 
@@ -47,7 +49,9 @@ src/http-client/
 4、5、11、13 条因此在拆分之前写不成断言。12-06 补上之后，第 3、4 条随之关闭
 （理由见第 7 节），其余四条仍然开着。12-07 关掉第 2 条：`NULL` 与"解析失败"在三个
 入口上都只产生返回值（`NULL` / `-1` / `NULL`），不再有哪条路能把空指针送到
-`inet_addr` 里。
+`inet_addr` 里。12-08 关掉第 1 条与第 10 条：`socket()` / `connect()` 的失败都从
+`http_create_socket` 以 -1 出来，组合层看得见（因此返回 NULL 而不是一块空串），
+描述符在成功与失败两条路上都还了回去。
 
 有两条约定是从实现里读出来、而不是设计出来的，用之前必须知道：
 
@@ -117,7 +121,7 @@ cd src/http-client
 make              # 静态库 bin/libhttpclient.a + 命令行 bin/http-client
 make lib          # 只建库
 make cli          # 只建命令行（链接 libhttpclient.a，不重编模块源码）
-make test         # test_api + test_wire（7 + 22 项，进程内，回环 TCP，不出网）
+make test         # test_api + test_wire + test_fd（7 + 22 + 8 项，进程内，回环 TCP，不出网）
 make check        # tests/smoke.sh（5 项，命令行行为）
 make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
 make bench        # 暂无吞吐可量，打印原因
@@ -149,26 +153,39 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 
 ## 测试与验证
 
-环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-07
+环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-08
 的复测结果；11-24 入库那次只有 `smoke.sh` 的 5 项，12-05 拆库后是 3 + 5 项，
-12-06 是 25 项，12-07 起是 29 项。
+12-06 是 25 项，12-07 是 29 项，12-08 起是 37 项。
 
 | 项目 | 结果 |
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（在默认三项之上再加 `-Wsign-conversion -Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`，合计十二个 `-W`） |
-| `make test` | **29 项**，0 失败（`tests/test_api.c` 7 项 + `tests/test_wire.c` 22 项，都只链接 `libhttpclient.a`） |
+| `make test` | **37 项**，0 失败（`tests/test_api.c` 7 项 + `tests/test_wire.c` 22 项 + `tests/test_fd.c` 8 项，都只链接 `libhttpclient.a`） |
 | `make check` | **5 项**，0 失败（`tests/smoke.sh`） |
-| `make sanitize` | 0 条警告，29 + 5 项全过，无 ASan/UBSan 报告 |
+| `make sanitize` | 0 条警告，37 + 5 项全过，无 ASan/UBSan 报告 |
 | 库的符号 | `nm -g --defined-only bin/libhttpclient.a` 恰好五个 `T`：`http_host_to_ip` / `http_create_socket` / `http_build_request` / `http_collect_response` / `http_send_request`；`nm -u` 里没有本模块自己的符号 |
 | 变异检验（12-06） | 三处变异分别命中 2 / 5 / 崩溃：`cap` 边界 `>=` 改 `>` 命中 2 项，`*out_len` 除以 2 命中 5 项，去掉 `len < 0` 那条守卫则进程直接 abort（`free(): double free detected in tcache 2`，退出码 134） |
 | 变异检验（12-07） | 三处 NULL 守卫逐个删掉，三处都被抓住，但**没有一条表现为 FAIL**：删 `http_send_request` 的 `ip` 守卫 → 退出码 134（`-1` 被当描述符送进 `FD_SET`，`1UL << (-1 % 64)` 是负移位，UBSan 报 `shift exponent -1 is negative`，fortify 版 `__chk_fail` 终止）；删 `http_create_socket` 的 `ip` 守卫 → 段错误（`inet_addr(NULL)`）；删 `http_host_to_ip` 的 `hostname` 守卫 → 段错误（`gethostbyname(NULL)` 在 glibc 内部解引用） |
+| 变异检验（12-08） | 三处：删 `socket()` 的返回值检查 → `EMFILE` 那 1 项 FAIL（返回值分辨不出来，只有 errno 能）；删 `connect` 失败分支的 `close` → 2 项 FAIL（两处描述符计数）；删组合层的 `sockfd < 0` → 退出码 134，**不表现为 FAIL**（同 12-07 的 `FD_SET(-1)`） |
+| 旧实现跑新用例（12-08） | 用改动之前的源码编出 `libhttpclient.a`，喂同一份 `test_fd.c`：`失败后描述符数不变` FAIL，第 4 项在 `FD_SET(-1, ...)` 上 `buffer overflow detected` 终止（退出码 134）——旧实现在这条路径上连"返回空串"都走不到 |
+| 回环 200 次真实请求（12-08） | 临时副本把端口换成 8080、`python3 -m http.server` 当对端：描述符 **3 → 3**；改动之前同一脚本 **3 → 203**。ASan + `detect_leaks=1` 下同样 3 → 3、无报告 |
 | 真实请求（回环） | 临时副本把端口从 80 改成 8080（其余逐字节相同）：假服务器收到的仍是 `GET /doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\r\n`，回一份 `Content-Length: 5` 的应答，客户端原样取回 |
 | 对端 RST（回环） | 同一条临时副本，假服务器 accept 后 `SO_LINGER(1,0)` 关闭：默认构建与 ASan 构建都以退出码 2 结束、stderr 一行说明，不再崩溃——11-24 在这一条上段错误 |
 | 解析失败（真实域名） | `./bin/http-client nonexistent.invalid /`：12-07 之前退出码 139（ASan 报 `SEGV` 在 `inet_addr`），现在是退出码 2 加 stderr 一行，ASan 构建同样干净 |
-| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` 1024 项、`make check` / `make sanitize` / `make bench` 全过 |
+| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` 1515 项、`make check` / `make sanitize` / `make bench` 全过 |
 
-**这 29 项各自钉住什么。** `test_api` 七项：五个函数的签名契约（写进显式类型的
+1515 是按各模块自报的汇总行（`检查项 N，失败 M` 与 `N 项检查，0 项失败` 两种格式）
+相加得到的，改动之前是 1507。此前记在这里的 1024 复现不出来，也没有查清是哪一步
+算错的；本文件从今天起只写这个可重算的数字，不再沿用旧值。
+
+这台机器上**外网 HTTP 不能用作证据**：DNS 走 Clash 的 fake-IP，`getent hosts
+example.com` 得到 `198.18.0.190`，TCP 能建立但对端零字节返回，于是
+`http_collect_response` 走 `select` 的 5 秒超时、拿到空串、驱动以退出码 0 结束。新旧实现在
+这一点上完全相同（改动前后各跑一次，输出一致），所以它不是 12-08 引入的，
+成功路径的实测一律放在回环上。
+
+**这 37 项各自钉住什么。** `test_api` 七项：五个函数的签名契约（写进显式类型的
 函数指针里，漂移就编不过；`http_build_request` 与 `http_collect_response` 12-07 才
 补进这组契约）、`localhost` 经 `/etc/hosts` 解析成 `127.0.0.1`、"两次调用共用一块
 静态缓冲区"（第 14 条的可观测形式）、以及第 2 条的四项空输入（见下）。
@@ -178,13 +195,15 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 第 2 条那四项的输入各不相同，因为"NULL 不崩"和"解析失败不崩"是两件事：
 
 - `http_host_to_ip(NULL)`、`http_create_socket(NULL)` 两项钉的是两个解引用点的守卫。
-- `http_send_request("", "/")` 钉的是组合层那处守卫，输入的**空串而不是 NULL**——
-  用 NULL 的话 `http_build_request` 自己的检查先返回 -1，这条路根本走不到 `ip == NULL`，
-  用例会因为别的原因通过（12-07 的变异检验第一次就是这么假绿的）。空串在解析器里
-  本地失败：实测 5 ms 返回 NULL、`h_errno = 3`，`strace -e trace=network` 里连一个
-  `AF_INET` socket 都没有。
-- `http_send_request(NULL, "/")` 只钉"NULL 进、NULL 出、不崩"这条契约；它不覆盖
-  `ip` 守卫（变异检验里删掉守卫这一项照样通过），文档里就按这个写，不冒充。
+- `http_send_request("", "/")` 钉的是组合层：空串**而不是 NULL**，因为 NULL 会让
+  `http_build_request` 自己的检查先返回 -1，这条路根本走不到连接那一步，用例会因为
+  别的原因通过（12-07 的变异检验第一次就是这么假绿的）。12-08 起组合层判的是
+  `http_create_socket` 的返回值，空串仍然经由"解析失败 → -1"走到那条判断上。
+  空串在解析器里本地失败：实测 5 ms 返回 NULL、`h_errno = 3`，
+  `strace -e trace=network` 里连一个 `AF_INET` socket 都没有。
+- `http_send_request(NULL, "/")` 只钉"NULL 进、NULL 出、不崩"这条契约。12-07 时它
+  明确不覆盖 `ip` 守卫（变异检验里删掉守卫这一项照样通过）；12-08 那处守卫换成了
+  "看 `sockfd` 的返回值"，本项仍然只是契约断言，覆盖它的是 `test_fd` 那组。
 
 
 `test_wire` 22 项分两组：
@@ -202,10 +221,26 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
   关闭时返回 0 与空串；12288 字节分三轮以上收完（钉 `realloc` + `strncat` 的追加
   循环，单轮就收完的用例对这段是盲的）；对端 RST 时返回 -1 且出参置空（第 4 条）。
 
-**仍然钉不住的是什么。** 三条：①`send` 的短写（第 11 条）——回环上 4 KiB 以内不会
+`test_fd` 8 项（12-08 新增），观测手段只有一个：`/proc/self/fd` 的条目数。它是
+Linux 专有的，比"读一遍源码，我记得关了"可靠——每次构建都重跑一次。
+
+- **不可达地址 `255.255.255.255`**（`connect` 立刻以 ENETUNREACH 失败，实测 0 ms）
+  五项：返回 -1、`errno` 属于网络类错误、失败后描述符数不变、`http_send_request`
+  返回 NULL、它之后描述符数仍不变。为什么不换成 `127.0.0.1`：那会变成"依赖这台机器
+  80 端口上没有监听"，有监听就连上了，同一份用例在不同机器上结论不同。
+- **描述符耗尽**三项：把 `RLIMIT_NOFILE` 软上限压到 64，再开满 `/dev/null`，
+  `socket()` 必然以 EMFILE 失败。钉的是 `errno == EMFILE`——修复前这里是 EBADF，
+  因为 -1 进了 `connect`；返回值同样是 -1，只有 errno 能区分。第三项是夹具自检：
+  恢复上限后还能打开描述符，避免"用完没恢复"把后续任何一项都变成 EMFILE 失败。
+
+**仍然钉不住的是什么。** 四条：①`send` 的短写（第 11 条）——回环上 4 KiB 以内不会
 发生，要构造需要把对端接收窗口压到极小；②`connect` 无超时（第 9 条）——断言它要
 等两三分钟；③`select` 返回 -1 与返回 0 无法区分（第 16 条）——要构造需要给一个
-会被同时关掉的描述符，会掩盖真正要测的东西。这三条都只记在已知局限里，不假装测过。
+会被同时关掉的描述符，会掩盖真正要测的东西；④**成功路径的 `close`**（第 10 条的
+另一半）——它需要真正连上 80 端口，而端口硬编码在 `src/httpclient.c` 里（第 12 条），
+`make test` 里没有可替换的靶子。这一条用临时副本 + 回环假服务器跑了 200 次
+（描述符 3 → 3，改动前 3 → 203），记在表里，但不挂进 `make test`：那需要改源码里的
+一个常量。前三条只记在已知局限里，不假装测过。
 
 下面两条是 2026-11-24 入库时复现的，也是 `/tmp` 里的临时副本，仓库源码没改；
 文件路径与行号是当时的（那个文件 12-05 已拆成 `src/httpclient.c`）。**两条现在都已修**：
@@ -286,6 +321,83 @@ ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` �
 
 ## 实现记录
 
+### 2026-12-08 关掉第 1 条与第 10 条：失败的 -1 不再被当描述符，描述符不再泄漏（第二阶段第 4 天）
+
+两条缺陷在同一条路径上，分开修都不成立：只判 `socket()` 的返回值而不加 `close`，
+失败路径照样泄漏；只加 `close` 而不判返回值，`-1` 仍然会进 `connect`。所以一天一起做。
+
+**改动一：`http_create_socket` 里 `socket()` 的返回值参与判断。**
+
+```c
+int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+if (sockfd < 0) return -1;
+```
+
+为什么非判不可：不判的话 -1 会进 `connect`，得到 EBADF，于是"描述符耗尽"这件事被
+伪装成"描述符非法"。返回值两种情况都是 -1，**只有 `errno` 能分辨**——这也是用例
+为什么钉 errno 而不只钉返回值（见下）。
+
+**改动二：`connect` 失败时关掉描述符，并把 `errno` 保住。**
+
+```c
+if (0 != connect(...)) {
+        int saved = errno;
+        close(sockfd);
+        errno = saved;
+        return -1;
+}
+```
+
+存一次再写回不是多余的：POSIX 对 `close` 的规定是失败时返回 -1 并置 `errno`，
+EINTR 打断同样可能改动它。若不管，"连接被拒"这个原因会被 `close` 的副作用冲掉，
+调用方拿到 -1 却不知道为什么。
+
+**改动三：组合层改判返回值。**
+
+12-07 那处 `if (ip == NULL) return NULL;` 撤掉，换成 `if (sockfd < 0) return NULL;`。
+撤掉的理由不是它错了，是它的前提没了：当时的注释写着"`http_create_socket` 的 -1
+在本函数里没人看（第 1 条未修）"，所以组合层必须自己判空。第 1 条修完之后，NULL 与
+"连不上"走的是同一条路（create_socket 的 NULL 守卫立刻返回 -1，不发系统调用），
+同一个条件不必在两层各判一次。`test_api` 里那项空前缀名的用例仍然通过，只是它现在
+命中 `sockfd < 0` 而不是 `ip == NULL`。
+
+**改动四：`http_send_request` 的每条出口都 `close`。**
+
+| 出口 | 关的位置 |
+|---|---|
+| 连接失败 | 在 `http_create_socket` 内部（描述符还没交出来） |
+| 拼请求失败 | `if (n < 0) { close(sockfd); return NULL; }` |
+| 收应答失败 | 先 `close` 再判 `rc`，失败时 `result` 已由 `http_collect_response` 置 NULL |
+| 成功 | 同上，返回前关闭 |
+
+写成"只有一条出口"的写法（拿不到就 `goto done`）也能省掉重复，但四条路径的收尾并不
+相同（拼请求失败时没有 `result` 要处理），逐一写出来比重构控制流更容易核对。
+
+**用例：`tests/test_fd.c` 8 项。** 观测手段是 `/proc/self/fd` 的条目数。设计这份用例
+时最费时间的不是写断言，是选靶子——两条失败路径对输入的要求完全不同：
+
+- 要观测"失败后有没有关"，`connect` 必须**真实地失败**：靶子取 `255.255.255.255`
+  （240.0.0.0/4 保留段，路由表里没有到它的路由），实测 `connect` 立刻以 ENETUNREACH
+  失败、0 ms。换成 `127.0.0.1` 就变成"依赖这台机器 80 端口上没有监听"，同一份用例
+  在别的机器上结论会反过来。
+- 要观测"`socket()` 的 -1 有没有进 `connect`"，只能让 `socket()` **失败**：
+  `RLIMIT_NOFILE` 软上限压到 64，再开满 `/dev/null`，`socket()` 必然 EMFILE。
+  这一项的判据只能是 `errno`（EMFILE 24 vs 修复前的 EBADF 9）。
+- 压完上限必须恢复，并且恢复之后自己验一次"还能打开描述符"：没恢复的话，后续任何
+  一项都会以 EMFILE 莫名其妙地失败，而失败原因看起来跟被测代码无关。
+
+**验证。**
+
+- 默认 / 加严各 0 警告；`make test` 37 项、`make check` 5 项、`make sanitize`
+  37 + 5 项无报告。
+- 回环 200 次真实请求（临时副本端口换 8080，`python3 -m http.server` 当对端）：
+  描述符 **3 → 3**；改动之前同一脚本 **3 → 203**。这是第 10 条唯一能直接看到的数字。
+- 旧实现跑新用例：`失败后描述符数不变` FAIL，下一项在 `FD_SET(-1, ...)` 上
+  `buffer overflow detected` 终止（134）。
+- 变异：删 `socket()` 检查 → 恰好 1 项 FAIL（EMFILE 那项）；删 `connect` 分支的
+  `close` → 2 项 FAIL；删组合层的 `sockfd < 0` → 134，**不表现为 FAIL**。
+  第三次连续三天遇到同一件事：这类守卫被删掉的表现是崩溃，判变异要看退出码。
+
 ### 2026-12-07 关掉第 2 条：空指针在三个入口上终止（第二阶段第 3 天）
 
 一天只动这一条。改动是三处 `if`，但它们不是同一个判断抄三遍——三处拦的是三条不同的
@@ -300,6 +412,10 @@ ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` �
 第三处为什么不能省：`http_create_socket` 返回的 -1 在 `http_send_request` 里没有人看
 （第 1 条还没修），所以失败不会自己变成 NULL。这也是第 1 条与第 2 条的实际耦合点——
 第 1 条一天不修，组合层就必须自己判空。
+
+**12-08 补记**：这条耦合在第二天就解开了。第 1 条修完之后 -1 在组合层看得见，
+那处 `ip == NULL` 因此撤掉、换成 `sockfd < 0`（理由见上一节）。上面这段是当天的
+记录，不改写——它记的是"当时为什么必须这么写"。
 
 用例加在 `tests/test_api.c`，3 项变 7 项。两项直接调入口，第三项用**空串**主机名，
 不用 NULL：用 NULL 的话 `http_build_request` 自己的 NULL 检查先返回 -1，`ip` 守卫
@@ -394,15 +510,22 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
 
 编号**不重排**：源码注释、头文件与提交信息里都写着"第 N 条"，改编号会让它们指向
 错条目。修掉的条目留在原位、划掉标题、写明修法日期与验法，指向第 7 节。
-现在 16 条里第 2、3、4 条已关闭（12-06 关 3、4，12-07 关 2），第一条组只剩第 1、5 条，
-第二、三组整体仍然开着。
+现在 16 条里第 1、2、3、4、10 条已关闭（12-06 关 3、4，12-07 关 2，12-08 关 1、10），
+第一条组只剩第 5 条，第二、三组整体仍然开着。
 
 **会崩 / 会写坏内存**
 
-1. **`socket()` 的返回值不检查。** 失败时返回 -1（POSIX `<sys/socket.h>` 的规定，
-   并置 `errno`），代码把 -1 当描述符继续用：`connect(-1, ...)` 得到 EBADF，
-   于是"描述符耗尽"这件事被伪装成"连不上服务器"，`fcntl(-1, ...)` 同样失败、
-   同样不检查。
+1. ~~**`socket()` 的返回值不检查。**~~ **已修 2026-12-08**：`socket()` 失败时立刻
+   返回 -1 并保留 `errno`；`http_send_request` 改判 `http_create_socket` 的返回值
+   （`sockfd < 0` → NULL），替掉 12-07 那处 `ip == NULL`（理由见第 7 节）。
+   修之前的形态：失败时返回 -1（POSIX `<sys/socket.h>` 的规定，并置 `errno`），
+   代码把 -1 当描述符继续用——`connect(-1, ...)` 得到 EBADF，"描述符耗尽"被伪装成
+   "描述符非法"；随后 `send(-1)` 与 `FD_SET(-1, ...)` 里的 `1UL << (-1 % 64)` 更是
+   负移位（C11 6.5.7p3 定义为未定义行为）；组合层最后返回一块**空字符串**，
+   调用方看到"成功但应答为空"。
+   验法：`test_fd` 的 EMFILE 两项（压 `RLIMIT_NOFILE` 造 `socket()` 失败，断言
+   `errno == EMFILE` 而不是 EBADF——返回值分辨不出来，只有 errno 能）与
+   `http_send_request` 返回 NULL 那一项。
 2. ~~**`gethostbyname` 返回 NULL 时不终止。**~~ **已修 2026-12-07**：三处守卫，
    分别挡在 `gethostbyname` 之前（`hostname == NULL`）、`inet_addr` 之前
    （`ip == NULL`）与组合层（`http_send_request` 拿不到地址就返回 NULL），
@@ -457,8 +580,15 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
 
 **资源与覆盖面的缺口**
 
-10. **`sockfd` 从不 `close`。** 每次调用泄漏一个描述符，`connect` 失败的分支同样
-    泄漏。
+10. ~~**`sockfd` 从不 `close`。**~~ **已修 2026-12-08**：`connect` 失败的分支在
+    `http_create_socket` 里关掉（先存 `errno`、关完写回，POSIX 允许 `close` 失败时
+    改写它），`http_send_request` 的四条出口各关一次（连接失败、拼请求失败、
+    收应答失败、成功）。
+    修之前的形态：每次调用泄漏一个描述符，`connect` 失败的分支同样泄漏。
+    验法：`test_fd` 的两项描述符计数（不可达地址，失败后 / `http_send_request`
+    之后都要与调用前相同）+ 一次回环 200 次真实请求（3 → 3；改动前 3 → 203）+
+    ASan + `detect_leaks=1` 下同一脚本无报告。成功路径那一半在 `make test` 里
+    钉不住，原因是端口硬编码（第 12 条），见第 5 节。
 11. **`send` 的返回值不检查。** `send` 允许短写（POSIX：返回实际写出的字节数，
     可能小于请求值），剩余字节被丢弃，服务器收到半个请求。回环上 4 KiB 以内几乎
     不会发生，但对端窗口小、或请求被 `sprintf` 拼到接近 4096 字节时会。
@@ -494,10 +624,10 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
       连带关闭第 3、4 条）
 - [x] 修第 2 条（`gethostbyname` 返回 NULL 时终止）：三处守卫 + `test_api` 四项空输入
       （2026-12-07）。剩下一条要连带修的还没做：第 1 条不修，组合层就必须自己判空
-- [ ] 修第 1 条：`socket()` / `connect()` 的 -1 不再被当描述符用（第 2 条的守卫因此
-      可以退化成"只在解引用点拦"）
+- [x] 修第 1 条：`socket()` / `connect()` 的 -1 不再被当描述符用（2026-12-08）。
+      组合层因此改判 `http_create_socket` 的返回值，12-07 那处 `ip == NULL` 随之撤掉
+- [x] 加 `close`，把第 10 条的泄漏消掉（2026-12-08；回环 200 次 3 → 3，LSan 干净）
 - [ ] 修第 5 条：初值改成 `malloc(1)` + `result[0] = '\0'`
-- [ ] 加 `close`，把第 10 条的泄漏消掉（LSan 下跑一次真实请求）
 - [ ] 修第 6、7、8 条：`F_GETFL | O_NONBLOCK`、每轮重设 `timeval`、
       每轮重建 `fd_set`
 - [ ] 修第 16 条：`select` 返回 -1 单独判为失败（与第 4 条同一类，但需要一份

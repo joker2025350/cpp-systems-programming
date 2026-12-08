@@ -37,8 +37,8 @@
  *     而 `http_send_request` **失败时也返回指针**（现在失败是 NULL，成功也仍可能
  *     是一块内容为空的缓冲区），因为它的返回值同时承担"缓冲区"与"应答字节"两个
  *     角色，调用方只看返回值分不清"对端什么都没回"和"发送失败"。
- *   - `http_send_request` 返回的那块堆内存由调用方 `free`；socket 从不关闭，
- *     每次调用泄漏一个描述符（第 10 条）。
+ *   - `http_send_request` 返回的那块堆内存由调用方 `free`；描述符在本函数内部关闭，
+ *     失败路径同样关闭（第 10 条，2026-12-08 关闭）。
  *   - 三个解析/发送函数都不可重入。`http_host_to_ip` 依赖 `gethostbyname` 与
  *     `inet_ntoa` 的静态缓冲区（第 14 条）：同一线程里连着调两次，第一次拿到的
  *     字符串会被第二次覆盖；跨线程并发调用则连缓冲区本身都没有保护。
@@ -67,6 +67,7 @@ char *http_host_to_ip(const char *hostname);
 
 /*
  * 建一条到 ip:80 的 TCP 连接，成功后把文件状态标志设成 O_NONBLOCK 并返回描述符。
+ * 成功时描述符归调用方，由调用方 `close`；失败时函数内部已经关过，调用方不必管。
  *
  * 形参没有 const，是照搬原文的签名：函数体只读它（`inet_addr` 的形参本就是
  * const char *）。改 const 与"换成 inet_pton"是同一批工作，还没做。
@@ -74,9 +75,12 @@ char *http_host_to_ip(const char *hostname);
  * ip 为 NULL 时返回 -1（2026-12-07 起）。这是第 2 条的解引用点：POSIX 对 `inet_addr`
  * 的规定是形参为"标准点分十进制形式的字符串"，NULL 连字符串都不是。
  *
- * 缺陷：socket() 的返回值不检查，失败时 -1 被当描述符继续用（第 1 条）；
- * connect() 失败的分支不关描述符（第 10 条）；connect 是阻塞的，没有超时（第 9 条）；
- * fcntl 用 F_SETFL 覆盖整个标志字而不是先 F_GETFL 再按位或（第 6 条）。
+ * 失败一律返回 -1 并保留 `errno`（2026-12-08 起，第 1 条与第 10 条的一半）：`socket()`
+ * 失败时不再把 -1 交给 `connect`，`connect()` 失败时描述符在这里关掉——关之前存一次
+ * `errno`、关之后写回，因为 POSIX 允许 `close` 失败时改写它。
+ *
+ * 缺陷：connect 是阻塞的，没有超时（第 9 条）；`fcntl` 用 F_SETFL 覆盖整个标志字
+ * 而不是先 F_GETFL 再按位或（第 6 条）；`fcntl` 的返回值本身也没检查。
  */
 int http_create_socket(char *ip);
 
@@ -135,13 +139,12 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len);
  * 在这个函数里，"发一个请求"因此没有第一手的行为可断言——它的价值只在于把三步
  * 串起来，用例要断言的东西在另外三个函数上。
  *
- * 返回：调用方负责 free；失败返回 NULL。名字解析失败（第 2 条）与拼请求装不下
- * （第 3 条）都在这里表达成 NULL。socket 仍然不关闭（第 10 条），所以每次成功调用
- * 泄漏一个描述符。
+ * 返回：调用方负责 free；失败返回 NULL。名字解析失败（第 2 条）、连接建立失败
+ * （第 1 条，2026-12-08 关闭）、拼请求装不下（第 3 条）都在这里表达成 NULL。
+ * 描述符在返回之前关闭，成功与失败都一样（第 10 条，2026-12-08 关闭）。
  *
- * 缺陷：send 的返回值不检查，短写会丢字节（第 11 条）；`http_create_socket` 返回
- * -1（socket / connect 失败）时本函数不检查，-1 会被当成描述符继续用（第 1 条）；
- * `malloc(sizeof(int))` 的初值（第 5 条，现在在 `http_collect_response` 里）。
+ * 缺陷：send 的返回值不检查，短写会丢字节（第 11 条）；`malloc(sizeof(int))` 的初值
+ * （第 5 条，现在在 `http_collect_response` 里）。
  */
 char *http_send_request(const char *hostname, const char *resource);
 
