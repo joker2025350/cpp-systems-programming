@@ -143,8 +143,7 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len);
  * （第 1 条，2026-12-08 关闭）、拼请求装不下（第 3 条）都在这里表达成 NULL。
  * 描述符在返回之前关闭，成功与失败都一样（第 10 条，2026-12-08 关闭）。
  *
- * 缺陷：send 的返回值不检查，短写会丢字节（第 11 条）；`malloc(sizeof(int))` 的初值
- * （第 5 条，现在在 `http_collect_response` 里）。
+ * 缺陷：send 的返回值不检查，短写会丢字节（第 11 条）。
  */
 char *http_send_request(const char *hostname, const char *resource);
 

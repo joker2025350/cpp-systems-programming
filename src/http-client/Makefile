@@ -5,7 +5,7 @@
 #   make            构建静态库与命令行工具（默认）
 #   make lib        只构建静态库 bin/libhttpclient.a
 #   make cli        只构建命令行工具 bin/http-client
-#   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为 / 描述符，链接 libhttpclient.a）
+#   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为 / 描述符 / 分配容量，链接 libhttpclient.a）
 #   make check      跑命令行行为检查（缺参数、退出码、输出）
 #   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
 #   make bench      暂无可量的吞吐，打印原因后正常退出
@@ -45,6 +45,7 @@ CLI      := $(OUT)/http-client
 TESTAPI  := $(OUT)/test_api
 TESTWIRE := $(OUT)/test_wire
 TESTFD   := $(OUT)/test_fd
+TESTALLOC := $(OUT)/test_alloc
 
 LIB_OBJ  := $(OUT)/httpclient.o
 CLI_OBJ  := $(OUT)/main.o
@@ -87,13 +88,25 @@ $(TESTWIRE): tests/test_wire.c $(LIB) | $(OUT)
 $(TESTFD): tests/test_fd.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
 
-test: $(TESTAPI) $(TESTWIRE) $(TESTFD)
+# test_alloc 用链接期符号替换观测"向分配器要了多少字节"（第 5 条的观测面只有这一处）：
+# --wrap 让 libhttpclient.a 里对 malloc / calloc / realloc 的未定义引用改指向
+# tests/test_alloc.c 的 __wrap_*，再由它们转给 __real_*。calloc 必须一起拦——修复前
+# 那对 `malloc` + `memset(0)` 在 -O2 下被 GCC 折成 `calloc`，只拦 malloc 会看不见它。
+# --wrap 是 GNU ld 的功能，不是 C 或 POSIX 的东西；换到不支持它的链接器上这份二进制
+# 编不过，而不是悄悄测了个空。
+$(TESTALLOC): tests/test_alloc.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) \
+		-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -o $@
+
+test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC)
 	@echo
 	@$(TESTAPI)
 	@echo
 	@$(TESTWIRE)
 	@echo
 	@$(TESTFD)
+	@echo
+	@$(TESTALLOC)
 
 check: $(CLI)
 	@sh tests/smoke.sh $(CLI)
@@ -104,13 +117,15 @@ sanitize:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitize \
 		CFLAGS='$(CFLAGS) $(SAN_FLAGS)' sanitize-run
 
-sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD)
+sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC)
 	@echo "\n--- 接口与名字解析用例（ASan + UBSan）---"
 	@$(TESTAPI)
 	@echo "\n--- 请求字节与收尾行为用例（ASan + UBSan）---"
 	@$(TESTWIRE)
 	@echo "\n--- 描述符与 errno 用例（ASan + UBSan）---"
 	@$(TESTFD)
+	@echo "\n--- 分配容量用例（ASan + UBSan）---"
+	@$(TESTALLOC)
 	@echo "\n--- 命令行行为（ASan + UBSan）---"
 	@sh tests/smoke.sh $(CLI)
 

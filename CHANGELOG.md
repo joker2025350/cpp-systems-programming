@@ -12,6 +12,47 @@
 
 ---
 
+## 2026-12-09
+
+### http-client（第二阶段第 5 天：第 5 条——初始分配的容量与它的用途对齐）
+
+容量与初始化必须一起改，单独改哪一半都留下一条没人看得见的路径。
+
+- 第 5 条：`malloc(sizeof(int))` + `memset(result, 0, sizeof(int))` 改成
+  `malloc(1)` + `result[0] = '\0'`。用途只是"存一个空字符串"（含结尾 NUL 的
+  1 字节），`int` 的宽度与本模块的容量需求没有关系（C11 6.2.5p5：`int` 的大小
+  由实现定义），x86-64 上 `sizeof(int) == 4 >= 1` 使"够用"成为 ABI 巧合而不是
+  不变量。依据：写入字节数超出分配得到的字节数是未定义行为（C11 6.5.2.1p2）。
+- 只改容量、不改初始化会被三层挡住，全部实测：编译期 `-Wstringop-overflow`
+  （`memset` 写 4 字节到 1 字节的对象，目标大小来自 `malloc` 的 `alloc_size`
+  属性）、运行期 fortify 的 `__memset_chk` 终止（退出码 134）、ASan
+  `heap-buffer-overflow` `WRITE of size 4`。关掉 fortify 之后静默通过——那条写
+  落在 glibc 最小 chunk 的可用空间里。
+- 只改初始化、不改容量不崩也不报警告，只有观测"向分配器要了多少字节"才看得见，
+  所以新增 `tests/test_alloc.c` 10 项：链接期符号替换
+  （`-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc`）记录请求字节数。
+  空应答（`recv` 第一次就是 0）钉初始容量；12288 字节多轮钉容量账面——请求量严格
+  递增、最后一笔恰好是最终长度 + 1、没有一笔超过它。`make test` 37 → **47 项**。
+- 观测面本身有价值的一处发现：只拦 `malloc` 会漏掉修复前的代码。-O2 下
+  `malloc(n)` + `memset(p, 0, n)` 被 GCC 折成 `calloc(1, n)`
+  （`-foptimize-strlen`），`nm -u` 里只剩 `calloc`；加 `-fno-optimize-strlen`
+  之后 `malloc` 回来、`calloc` 消失。因此旧实现在 -O2 下报 `calloc(4)`、
+  在 -O0 下报 `malloc(4)`——优化器改的是调用形态，而观测面钉在形态上。
+
+验证：
+
+- 默认与加严（十二个 `-W`）构建各 0 警告；`make test` 47 项（7 + 22 + 8 + 10）
+  0 失败；`make check` 5 项；`make sanitize` 47 + 5 项无 ASan/UBSan 报告。
+- 旧实现（改动之前的源码编出的 `libhttpclient.a`）跑 `test_alloc`：两项初始分配
+  项 FAIL，日志分别是 `calloc(4)`（-O2）与 `malloc(4)`（-O0）。
+- 变异三处：容量回退 → 2 项 FAIL；初始化回退 → 编译警告 + fortify 终止 + ASan
+  `WRITE of size 4`；`realloc` 少算结尾 NUL → 容量账面 1 项 FAIL，ASan 在
+  `strncat` 报 `heap-buffer-overflow`。
+- 整仓 `SKIP=mysql-client`：构建 0 警告，`make test` 1515 → **1525** 项，
+  `make check` / `make sanitize` / `make bench` 全过（sanitize 无报告）。
+
+---
+
 ## 2026-12-08
 
 ### http-client（第二阶段第 4 天：第 1、10 条一起关——失败的 -1 不再被当描述符，描述符不再泄漏）

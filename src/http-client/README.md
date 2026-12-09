@@ -6,11 +6,13 @@
 
 2026-11-24 入库（单文件程序），2026-12-05 拆成库，2026-12-06 把"拼请求"与
 "收应答"各提成一个函数，2026-12-07 关掉最后一条会让进程崩的缺陷，2026-12-08 把
-"失败"在连接这一层表达清楚并消掉描述符泄漏。当前状态一句话：
-**`httpclient.h` 暴露五个函数，`main.c` 只链接 `libhttpclient.a`；请求字节、
-应答收尾、名字解析失败、连接失败的 errno、描述符有没有还回去，这五件事都有能离线
-断言的入口，16 条已知缺陷里第 1、2、3、4、10 条已修，其余照旧**（第 8 节）。
-第二阶段窗口是 2026-12-05 ~ 2026-12-12，按第 9 节的顺序逐日推进。
+"失败"在连接这一层表达清楚并消掉描述符泄漏，2026-12-09 把初始分配的容量与它的用途
+对齐（一个空字符串的 1 字节）。当前状态一句话：**`httpclient.h` 暴露五个函数，
+`main.c` 只链接 `libhttpclient.a`；请求字节、应答收尾、名字解析失败、连接失败的
+errno、描述符有没有还回去、初始分配要了多少字节，这六件事都有能离线断言的入口，
+16 条已知缺陷里第 1、2、3、4、5、10 条已修——"会崩/会写坏内存"那一组清空，
+其余两组照旧**（第 8 节）。第二阶段窗口是 2026-12-05 ~ 2026-12-12，
+按第 9 节的顺序逐日推进。
 
 ## 目录结构
 
@@ -26,6 +28,7 @@ src/http-client/
     ├── test_api.c           7 项：签名契约、名字解析、三处 NULL/解析失败（链接 libhttpclient.a）
     ├── test_wire.c          22 项：请求字节逐字节、容量边界、收尾行为（回环 TCP）
     ├── test_fd.c            8 项：失败后描述符数不变、EMFILE 时 errno 未被覆盖（/proc/self/fd）
+    ├── test_alloc.c         10 项：初始分配与追加的请求字节数（链接期 --wrap malloc/calloc/realloc）
     └── smoke.sh             5 项：命令行行为（缺参数、退出码、无输出）
 ```
 
@@ -51,7 +54,11 @@ src/http-client/
 入口上都只产生返回值（`NULL` / `-1` / `NULL`），不再有哪条路能把空指针送到
 `inet_addr` 里。12-08 关掉第 1 条与第 10 条：`socket()` / `connect()` 的失败都从
 `http_create_socket` 以 -1 出来，组合层看得见（因此返回 NULL 而不是一块空串），
-描述符在成功与失败两条路上都还了回去。
+描述符在成功与失败两条路上都还了回去。12-09 关掉第 5 条：初始分配从
+`malloc(sizeof(int))` 改成 `malloc(1)`、初始化从 `memset(result, 0, sizeof(int))`
+改成 `result[0] = '\0'`，容量与用途成了同一个数。这一条的观测面只有"向分配器要了
+多少字节"——空串内容、返回值、描述符数都看不见它，因此另建了一个靠链接期符号替换
+观测分配请求的二进制（`test_alloc`，见第 5 节）。
 
 有两条约定是从实现里读出来、而不是设计出来的，用之前必须知道：
 
@@ -121,7 +128,7 @@ cd src/http-client
 make              # 静态库 bin/libhttpclient.a + 命令行 bin/http-client
 make lib          # 只建库
 make cli          # 只建命令行（链接 libhttpclient.a，不重编模块源码）
-make test         # test_api + test_wire + test_fd（7 + 22 + 8 项，进程内，回环 TCP，不出网）
+make test         # test_api + test_wire + test_fd + test_alloc（7 + 22 + 8 + 10 项，进程内，回环 TCP，不出网）
 make check        # tests/smoke.sh（5 项，命令行行为）
 make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
 make bench        # 暂无吞吐可量，打印原因
@@ -153,31 +160,34 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 
 ## 测试与验证
 
-环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-08
+环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-09
 的复测结果；11-24 入库那次只有 `smoke.sh` 的 5 项，12-05 拆库后是 3 + 5 项，
-12-06 是 25 项，12-07 是 29 项，12-08 起是 37 项。
+12-06 是 25 项，12-07 是 29 项，12-08 是 37 项，12-09 起是 47 项。
 
 | 项目 | 结果 |
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（在默认三项之上再加 `-Wsign-conversion -Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`，合计十二个 `-W`） |
-| `make test` | **37 项**，0 失败（`tests/test_api.c` 7 项 + `tests/test_wire.c` 22 项 + `tests/test_fd.c` 8 项，都只链接 `libhttpclient.a`） |
+| `make test` | **47 项**，0 失败（`tests/test_api.c` 7 项 + `tests/test_wire.c` 22 项 + `tests/test_fd.c` 8 项 + `tests/test_alloc.c` 10 项，都只链接 `libhttpclient.a`） |
 | `make check` | **5 项**，0 失败（`tests/smoke.sh`） |
-| `make sanitize` | 0 条警告，37 + 5 项全过，无 ASan/UBSan 报告 |
+| `make sanitize` | 0 条警告，47 + 5 项全过，无 ASan/UBSan 报告 |
 | 库的符号 | `nm -g --defined-only bin/libhttpclient.a` 恰好五个 `T`：`http_host_to_ip` / `http_create_socket` / `http_build_request` / `http_collect_response` / `http_send_request`；`nm -u` 里没有本模块自己的符号 |
 | 变异检验（12-06） | 三处变异分别命中 2 / 5 / 崩溃：`cap` 边界 `>=` 改 `>` 命中 2 项，`*out_len` 除以 2 命中 5 项，去掉 `len < 0` 那条守卫则进程直接 abort（`free(): double free detected in tcache 2`，退出码 134） |
 | 变异检验（12-07） | 三处 NULL 守卫逐个删掉，三处都被抓住，但**没有一条表现为 FAIL**：删 `http_send_request` 的 `ip` 守卫 → 退出码 134（`-1` 被当描述符送进 `FD_SET`，`1UL << (-1 % 64)` 是负移位，UBSan 报 `shift exponent -1 is negative`，fortify 版 `__chk_fail` 终止）；删 `http_create_socket` 的 `ip` 守卫 → 段错误（`inet_addr(NULL)`）；删 `http_host_to_ip` 的 `hostname` 守卫 → 段错误（`gethostbyname(NULL)` 在 glibc 内部解引用） |
 | 变异检验（12-08） | 三处：删 `socket()` 的返回值检查 → `EMFILE` 那 1 项 FAIL（返回值分辨不出来，只有 errno 能）；删 `connect` 失败分支的 `close` → 2 项 FAIL（两处描述符计数）；删组合层的 `sockfd < 0` → 退出码 134，**不表现为 FAIL**（同 12-07 的 `FD_SET(-1)`） |
 | 旧实现跑新用例（12-08） | 用改动之前的源码编出 `libhttpclient.a`，喂同一份 `test_fd.c`：`失败后描述符数不变` FAIL，第 4 项在 `FD_SET(-1, ...)` 上 `buffer overflow detected` 终止（退出码 134）——旧实现在这条路径上连"返回空串"都走不到 |
+| 变异检验（12-09） | 三处：容量回退成 `malloc(sizeof(int))` → 2 项 FAIL（报出 `malloc(4)`）；容量 1 字节而初始化仍写 `sizeof(int)` → 编译期一条 `-Wstringop-overflow`（`memset` 写 4 字节到 1 字节的对象），运行期 fortify 的 `__memset_chk` 终止（退出码 134），ASan 报 `heap-buffer-overflow` `WRITE of size 4`；`realloc` 少算结尾 NUL → 1 项 FAIL（容量账面），ASan 在 `strncat` 报 `heap-buffer-overflow` |
+| 旧实现跑新用例（12-09） | 同一份 `test_alloc.c` 喂改动之前的库：`初始分配恰好一次，请求 1 字节` 两项 FAIL。有意思的是 -O2 构建里报出的是 `calloc(4)` 而不是 `malloc(4)`——`malloc` + `memset(0)` 被 GCC 折成了 `calloc`，而 -O0 构建里是 `malloc(4)`（见第 7 节） |
 | 回环 200 次真实请求（12-08） | 临时副本把端口换成 8080、`python3 -m http.server` 当对端：描述符 **3 → 3**；改动之前同一脚本 **3 → 203**。ASan + `detect_leaks=1` 下同样 3 → 3、无报告 |
 | 真实请求（回环） | 临时副本把端口从 80 改成 8080（其余逐字节相同）：假服务器收到的仍是 `GET /doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\r\n`，回一份 `Content-Length: 5` 的应答，客户端原样取回 |
 | 对端 RST（回环） | 同一条临时副本，假服务器 accept 后 `SO_LINGER(1,0)` 关闭：默认构建与 ASan 构建都以退出码 2 结束、stderr 一行说明，不再崩溃——11-24 在这一条上段错误 |
 | 解析失败（真实域名） | `./bin/http-client nonexistent.invalid /`：12-07 之前退出码 139（ASan 报 `SEGV` 在 `inet_addr`），现在是退出码 2 加 stderr 一行，ASan 构建同样干净 |
-| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` 1515 项、`make check` / `make sanitize` / `make bench` 全过 |
+| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` 1525 项、`make check` / `make sanitize` / `make bench` 全过（sanitize 下无 ASan/UBSan 报告） |
 
-1515 是按各模块自报的汇总行（`检查项 N，失败 M` 与 `N 项检查，0 项失败` 两种格式）
-相加得到的，改动之前是 1507。此前记在这里的 1024 复现不出来，也没有查清是哪一步
-算错的；本文件从今天起只写这个可重算的数字，不再沿用旧值。
+1525 是按各模块自报的汇总行（`检查项 N，失败 M` 与 `N 项检查，0 项失败` 两种格式）
+相加得到的：12-08 是 1515，今天加了 `test_alloc` 的 10 项。此前记在这里的 1024
+复现不出来，也没有查清是哪一步算错的；本文件从 12-08 起只写这个可重算的数字，
+不再沿用旧值。
 
 这台机器上**外网 HTTP 不能用作证据**：DNS 走 Clash 的 fake-IP，`getent hosts
 example.com` 得到 `198.18.0.190`，TCP 能建立但对端零字节返回，于是
@@ -185,7 +195,7 @@ example.com` 得到 `198.18.0.190`，TCP 能建立但对端零字节返回，于
 这一点上完全相同（改动前后各跑一次，输出一致），所以它不是 12-08 引入的，
 成功路径的实测一律放在回环上。
 
-**这 37 项各自钉住什么。** `test_api` 七项：五个函数的签名契约（写进显式类型的
+**这 47 项各自钉住什么。** `test_api` 七项：五个函数的签名契约（写进显式类型的
 函数指针里，漂移就编不过；`http_build_request` 与 `http_collect_response` 12-07 才
 补进这组契约）、`localhost` 经 `/etc/hosts` 解析成 `127.0.0.1`、"两次调用共用一块
 静态缓冲区"（第 14 条的可观测形式）、以及第 2 条的四项空输入（见下）。
@@ -232,6 +242,20 @@ Linux 专有的，比"读一遍源码，我记得关了"可靠——每次构建
   `socket()` 必然以 EMFILE 失败。钉的是 `errno == EMFILE`——修复前这里是 EBADF，
   因为 -1 进了 `connect`；返回值同样是 -1，只有 errno 能区分。第三项是夹具自检：
   恢复上限后还能打开描述符，避免"用完没恢复"把后续任何一项都变成 EMFILE 失败。
+
+`test_alloc` 10 项（12-09 新增），观测手段是链接期符号替换：构建时给
+`-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc`，`libhttpclient.a` 对这三个
+符号的未定义引用就绕到 `tests/test_alloc.c` 的 `__wrap_*`，由它们记下请求字节数再转给
+`__real_*`。它回答的是"向分配器要了多少字节"，这是第 5 条唯一的观测面。
+
+- **空应答四项**：对端一个字节不发就关闭，`recv` 第一次就返回 0，循环一次都不进——
+  这是唯一能把"初始分配"单独隔出来的输入（有一次 `realloc`，账就混了）。断言返回 0、
+  空串、**初始分配恰好一次且请求 1 字节**（第 5 条的靶子）、没有 `realloc`。
+- **12288 字节六项**：同一份输入换成三轮以上收完。断言内容回归、初始分配 1 字节、
+  `realloc` 至少三次、请求量**严格递增**、**最后一笔恰好是最终长度 + 1**、没有任何
+  一笔超过最终长度 + 1。后两条是"容量账面"：漏算结尾 NUL 或预留空洞都会让它 FAIL。
+  这一组在修第 5 条之前之后都成立，它防的是以后改成 2 倍增长时把某个 `+1` 丢掉——
+  那时内容比对可能仍然通过，只有账面这一项会响。
 
 **仍然钉不住的是什么。** 四条：①`send` 的短写（第 11 条）——回环上 4 KiB 以内不会
 发生，要构造需要把对端接收窗口压到极小；②`connect` 无超时（第 9 条）——断言它要
@@ -320,6 +344,77 @@ ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` �
 `make bench` 目前只打印这段原因，不留空目标，也不假装量过。
 
 ## 实现记录
+
+### 2026-12-09 关掉第 5 条：初始分配的容量与它的用途对齐（第二阶段第 5 天）
+
+两行，但必须当一处改：
+
+```c
+char *result = malloc(1);
+if (result == NULL) return -1;
+result[0] = '\0';
+```
+
+原来那两行是 `malloc(sizeof(int))` 与 `memset(result, 0, sizeof(int))`：容量与初始化
+都按 `int` 的宽度算，而用途只是"存一个空字符串"（含结尾 NUL 的 1 字节）。两处数字
+一致，所以编译器没有任何意见；一个 `int` 与本模块的容量需求又没有关系（C11 6.2.5p5：
+`int` 的大小由实现定义），于是"够用"这件事依赖 ABI 的巧合而不是代码里的不变量。
+
+**为什么不能只改一处。** 两个方向都实测过（第 5 节的变异检验）：
+
+- 只把容量改成 1 字节、初始化仍写 `sizeof(int)`：编译期就有
+  `-Wstringop-overflow`（"`memset` writing 4 bytes into a region of size 1"，
+  目标对象的大小来自 `malloc` 的 `alloc_size` 属性），运行期 fortify 的
+  `__memset_chk` 直接终止（退出码 134），ASan 报 `heap-buffer-overflow`、
+  `WRITE of size 4`。关掉 fortify 之后两种构建都静默通过——那条 `4` 字节的写
+  落在 glibc 最小 chunk 的可用空间里，谁也看不见。
+- 只把初始化改成 `result[0] = '\0'`、容量仍是 `sizeof(int)`：不崩、不报警告、
+  内容正确，**只有**观测分配请求的手段才看得见 `malloc(4)`。这就是这一条的靶子。
+
+**观测面为什么只有"向分配器要了多少字节"。** 空串的内容就是一个 NUL，
+返回值是 `0`，描述符数与它无关：三种现成的观测手段在这条上全是盲的。所以新建
+`tests/test_alloc.c`，用链接期符号替换（GNU ld 的 `--wrap`）记下请求字节数：
+被链接目标文件对 `malloc` / `calloc` / `realloc` 的未定义引用改指 `__wrap_*`，
+再由它们转给 `__real_*`。contact-list 早就在用同一手段做分配失败注入，这里只是
+换了个用途——从一个"让它失败"变成"看它要多少"。
+
+**为什么连 `calloc` 一起拦——这一天的意外发现。** 第一次只拦 `malloc` 与 `realloc`，
+拿改动之前的库跑，日志里显示"初始分配 0 次"：一次 `malloc` 都没有。原因不是没分配，
+而是 `malloc(n)` 紧跟 `memset(p, 0, n)` 这个组合在 -O2 下被 GCC 折成了
+`calloc(1, n)`（`-foptimize-strlen` 带的变换，-O1 起默认开）。两处实测：
+
+```
+$ cc -std=c11 -O2 -Iinclude -c src/httpclient.c -o old.o
+$ nm -u old.o | grep -E "malloc|calloc|memset"
+                 U calloc                     ← 没有 malloc、没有 memset
+
+$ cc -std=c11 -O2 -fno-optimize-strlen -Iinclude -c src/httpclient.c -o old_nostrlen.o
+$ nm -u old_nostrlen.o | grep -E "malloc|calloc|memset"
+                 U malloc                     ← 加回 malloc，calloc 消失
+```
+
+于是同一份用例在 -O2 下读到 `calloc(4)`、在 -O0 下读到 `malloc(4)`，两条都是 FAIL，
+但报出来的"函数名"不同。**拦一个符号就以为观测面完整，是这一天最容易犯的错**——
+优化器改的是调用的形态，不是行为，而观测面是钉在形态上的。修完之后的代码是
+`malloc(1)` + `result[0] = '\0'`，没有 `memset`，也就没有这个折叠，-O0 与 -O2
+的日志一致。
+
+**用例：`tests/test_alloc.c` 10 项**（设计说明见第 5 节）。两组输入的分工是
+"能不能把初始分配单独隔出来"：空应答（`recv` 第一次就是 0，一次追加都没有）钉初始
+容量；12288 字节（至少三轮追加）钉容量账面——请求量严格递增、最后一笔恰好是
+最终长度 + 1、没有一笔超过它。
+
+**验证。**
+
+- 默认 / 加严（十二个 `-W`）各 0 警告；`make test` **47 项**（7 + 22 + 8 + 10）、
+  `make check` 5 项、`make sanitize` 47 + 5 项无 ASan/UBSan 报告。
+- 旧实现跑新用例：两项初始分配项 FAIL，-O2 下日志是 `calloc(4)`、-O0 下是
+  `malloc(4)`（见上）。
+- 变异三处：容量回退 → 2 项 FAIL；初始化回退 → 编译警告 + fortify 终止 + ASan
+  `WRITE of size 4`；`realloc` 少算结尾 NUL → 容量账面 1 项 FAIL，ASan 在 `strncat`
+  报 `heap-buffer-overflow`。
+- 整仓 `SKIP=mysql-client`：构建 0 警告，`make test` 1515 → **1525** 项，
+  check / sanitize / bench 全过。
 
 ### 2026-12-08 关掉第 1 条与第 10 条：失败的 -1 不再被当描述符，描述符不再泄漏（第二阶段第 4 天）
 
@@ -455,6 +550,10 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
 `close`（第 10 条）、`send` 的返回值仍不检查（第 11 条）、`select` 返回 -1 仍与
 返回 0 走同一条路（第 16 条，12-06 新记）。
 
+**12-09 补记**：这段里列的五条已关三条（第 10 条 12-08、第 5 条 12-09），
+第 7、8、11、16 条仍开着。上面这段不改写——它记的是"当时为什么判断这些不算
+必须做的事"。
+
 新增 `tests/test_wire.c` 22 项（请求字节 12 + 收尾行为 10），与 `test_api` 一起挂在
 `make test` 与 `make sanitize` 下。期望值全部手写，不从程序输出抄。
 
@@ -510,8 +609,8 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
 
 编号**不重排**：源码注释、头文件与提交信息里都写着"第 N 条"，改编号会让它们指向
 错条目。修掉的条目留在原位、划掉标题、写明修法日期与验法，指向第 7 节。
-现在 16 条里第 1、2、3、4、10 条已关闭（12-06 关 3、4，12-07 关 2，12-08 关 1、10），
-第一条组只剩第 5 条，第二、三组整体仍然开着。
+现在 16 条里第 1、2、3、4、5、10 条已关闭（12-06 关 3、4，12-07 关 2，12-08 关 1、10，
+12-09 关 5），**第一条组已经清空**，第二、三组整体仍然开着。
 
 **会崩 / 会写坏内存**
 
@@ -556,10 +655,16 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
    `strncat(NULL, buffer, SIZE_MAX)`。**已实测崩**（第 5 节）。
    验法：`test_wire` 的 `对端 RST` 两项（回环上 `SO_LINGER(1,0)` 关闭）
    + 一次真实的 RST 端到端（退出码 2）。
-5. **`result` 的初始分配与用途不匹配。** `malloc(sizeof(int))` 给 4 字节，用途是
-   "存一个空字符串"，而空字符串只要 1 字节。在 x86-64 上 `sizeof(int) == 4 >= 1`，
-   所以"恰好够用"是巧合：换成更窄的整型或别的 ABI 就变成"分配 2 字节、
-   `strlen` 读 4 字节"的越界读。
+5. ~~**`result` 的初始分配与用途不匹配。**~~ **已修 2026-12-09**：`malloc(1)` +
+   `result[0] = '\0'`，容量与初始化都按"一个空字符串"算，与 `sizeof(int)` 脱钩。
+   修之前的形态：`malloc(sizeof(int))` 给 4 字节、`memset(result, 0, sizeof(int))`
+   写 4 字节，而用途只是"存一个空字符串"，1 字节（含结尾 NUL）就够。一个 `int` 的
+   宽度与本模块的容量需求没有任何关系（C11 6.2.5p5：`int` 的大小由实现定义）；
+   在 x86-64 上 `sizeof(int) == 4 >= 1`，所以"恰好够用"是巧合而不是不变量。
+   依据：容量与访问范围必须自洽——写入的字节数超出分配得到的字节数是未定义行为
+   （C11 6.5.2.1p2 的下标越界规则；`malloc` 分配的对象只有 `n` 字节）。
+   验法：`test_alloc` 的初始分配四项（用 `--wrap` 观测请求字节数，`1` 而不是 `4`）；
+   另有 12288 字节那一组的容量账面六项，防止追加路径把结尾 NUL 算漏。
 
 **语义错误，当前不崩**
 
@@ -627,7 +732,8 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
 - [x] 修第 1 条：`socket()` / `connect()` 的 -1 不再被当描述符用（2026-12-08）。
       组合层因此改判 `http_create_socket` 的返回值，12-07 那处 `ip == NULL` 随之撤掉
 - [x] 加 `close`，把第 10 条的泄漏消掉（2026-12-08；回环 200 次 3 → 3，LSan 干净）
-- [ ] 修第 5 条：初值改成 `malloc(1)` + `result[0] = '\0'`
+- [x] 修第 5 条：初值改成 `malloc(1)` + `result[0] = '\0'`（2026-12-09；
+      `test_alloc` 10 项，观测手段是 `--wrap` 记分配请求字节数）
 - [ ] 修第 6、7、8 条：`F_GETFL | O_NONBLOCK`、每轮重设 `timeval`、
       每轮重建 `fd_set`
 - [ ] 修第 16 条：`select` 返回 -1 单独判为失败（与第 4 条同一类，但需要一份

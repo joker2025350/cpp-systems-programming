@@ -161,9 +161,13 @@ int http_build_request(const char *hostname, const char *resource,
  * 直到 recv 返回 0 或 select 等满 5 秒。函数体是 2026-12-05 那个 while 循环的
  * 原样搬移，唯一的语义改动是 recv 返回 -1 的处理（见下面第 4 条那段注释）。
  *
- * 照旧没有动的地方：初始分配仍是 malloc(sizeof(int))，与"存空字符串只要 1 字节"
- * 这个用途不匹配（第 5 条）；timeval 与 fd_set 仍不在循环里重建（第 7、8 条）；
+ * 照旧没有动的地方：timeval 与 fd_set 仍不在循环里重建（第 7、8 条）；
  * 追加仍是 strlen + strncat，也就是每轮从头扫一遍（性能一节说它是 O(n²)）。
+ *
+ * 初始分配与初始化在 2026-12-09 一并对齐（第 5 条关闭）：malloc(1) + result[0] = '\0'。
+ * 原来那句是 malloc(sizeof(int)) + memset(result, 0, sizeof(int))——为"存一个空字符串"
+ * 申请了 4 字节，写得也是 4 字节。x86-64 上 sizeof(int) == 4 ≥ 1，于是"够用"是巧合，
+ * 不是不变量；两处都是按 int 的大小算的，谁改了其中一处，另一处就变成越界。
  */
 int http_collect_response(int fd, char **out_buf, size_t *out_len) {
 
@@ -183,9 +187,15 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len) {
 	tv.tv_sec = 5;
 	tv.tv_usec = 0;
 
-	char *result = malloc(sizeof(int));
+	/*
+	 * 第 5 条（2026-12-09 关闭）：容量按用途算，就是"一个空字符串"的 1 字节
+	 * （含结尾 NUL），不是 sizeof(int)。初始化也只写这 1 字节——写满 sizeof(int)
+	 * 与 malloc(1) 配在一起就是越界写（C11 6.5.2.1p2 的未定义行为）。
+	 * 空字符串这个用途没有变，变的是它现在与容量是同一个数。
+	 */
+	char *result = malloc(1);
 	if (result == NULL) return -1;
-	memset(result, 0, sizeof(int));
+	result[0] = '\0';
 
 	while (1) {
 
