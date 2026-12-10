@@ -1,18 +1,24 @@
 /*
  * httpclient.h —— http-client 模块的对外接口
  *
- * 五个函数。前三个对应一次 HTTP GET 的三个阶段，后两个是其中的两个步骤被单独
- * 暴露出来的形态（2026-12-06）：
+ * 六个函数。前三个对应一次 HTTP GET 的三个阶段，接下来两个是其中的两个步骤被
+ * 单独暴露出来的形态（2026-12-06），最后一个是连接建立里的一步（2026-12-10）：
  *
  *   域名解析   http_host_to_ip       主机名 -> 点分十进制 IPv4 字符串（A 记录）
  *   连接建立   http_create_socket    建一条到 ip:80 的 TCP 连接，切成非阻塞
  *   请求与应答 http_send_request     发一个 GET，把应答字节原样收回
  *   拼请求     http_build_request    host + resource -> 请求字节（带长度上界）
  *   收应答     http_collect_response 描述符 -> 应答字节 + 长度
+ *   设非阻塞   http_set_nonblock     描述符 -> 原有标志 | O_NONBLOCK
  *
  * 为什么后两个要单独存在：`http_send_request` 要连真实网络才有输入，用例控制不了
  * 它收到什么、发出什么。把"拼"与"收"各自变成一个纯函数式的步骤之后，请求字节可以
  * 与手写字面量逐字节比对，收尾行为可以用回环对端喂定长字节来断言——都不需要外网。
+ *
+ * 为什么 2026-12-10 又多一个：`fcntl(fd, F_SETFL, O_NONBLOCK)` 的错法是"覆盖整个
+ * 标志字"，而覆盖与按位或在"刚建的 socket"上得到的标志字一模一样——没有观测面。
+ * 提成独立函数之后，用例可以把一个**已经带着 O_APPEND** 的普通文件交进来，检查
+ * 别的位有没有被抹掉（tests/test_flags.c）。
  *
  * 2026-12-05 从单文件程序拆出。三个函数体一行未改（逐行沿用 2026-11-24 入库的那份，
  * 原始素材 D:\7. http客户端请求\code\httprequest.c），只做了三件与行为无关的事：
@@ -77,12 +83,29 @@ char *http_host_to_ip(const char *hostname);
  *
  * 失败一律返回 -1 并保留 `errno`（2026-12-08 起，第 1 条与第 10 条的一半）：`socket()`
  * 失败时不再把 -1 交给 `connect`，`connect()` 失败时描述符在这里关掉——关之前存一次
- * `errno`、关之后写回，因为 POSIX 允许 `close` 失败时改写它。
+ * `errno`、关之后写回，因为 POSIX 允许 `close` 失败时改写它。2026-12-10 起，
+ * "切成非阻塞"这一步失败也走同一个出口（关描述符、保留 `errno`）。
  *
- * 缺陷：connect 是阻塞的，没有超时（第 9 条）；`fcntl` 用 F_SETFL 覆盖整个标志字
- * 而不是先 F_GETFL 再按位或（第 6 条）；`fcntl` 的返回值本身也没检查。
+ * 缺陷：connect 是阻塞的，没有超时（第 9 条）。第 6 条（`fcntl` 覆盖标志字与不检查
+ * 返回值）2026-12-10 已关闭，改法见下面的 `http_set_nonblock`。
  */
 int http_create_socket(char *ip);
+
+/*
+ * 把描述符的文件状态标志设成"它原有的标志 | O_NONBLOCK"。成功返回 0；
+ * 失败返回 -1 并保留 `errno`（`fcntl` 的 F_GETFL / F_SETFL 失败时置位）。
+ *
+ * 为什么不直接 `fcntl(fd, F_SETFL, O_NONBLOCK)`：POSIX 规定 F_SETFL 是把文件状态
+ * 标志**设为**第三个参数的值，不是按位或——那样的调用会把此前生效的 O_ASYNC、
+ * O_DIRECT 等位一并清掉。本函数先 F_GETFL 取回现有的标志字，按位或上 O_NONBLOCK
+ * 再写回，于是"别的位"与调用之前的取值无关，不会被抹掉（第 6 条，2026-12-10）。
+ *
+ * 对任何描述符都成立：socket 上 O_NONBLOCK 真正生效；普通文件上内核接受该标志但
+ * 读写行为不变（普通文件的 `read` 不会返回 EAGAIN）。因此它既被 `http_create_socket`
+ * 使用，也能被用例拿普通文件验证"原有标志位有没有丢"——那是这一条唯一能断言的差别
+ * （tests/test_flags.c）。
+ */
+int http_set_nonblock(int fd);
 
 /*
  * 把一次 GET 的请求字节写进 out。不碰 socket、不碰网络、不分配内存。
@@ -117,6 +140,11 @@ int http_build_request(const char *hostname, const char *resource,
  * 它一定会发生），或者 `select` 等满 5 秒。所以它**不解析应答**：没有状态行、
  * 没有头部、不认 Content-Length、不认 chunked（第 13 条）。
  *
+ * 5 秒的含义是**相邻两次数据之间**最长等多久（空闲超时），不是整次调用的总预算：
+ * 2026-12-10 起 timeval 每轮重建，对端只要在 5 秒内再送一个字节，就一直收下去，
+ * 于是整次调用的时长没有上界。2026-12-10 之前那份 timeval 被 Linux 改成"剩余时间"
+ * 之后继续复用，几轮下来归零，退化成纯轮询（第 7 条）。
+ *
  * 成功返回 0，*out_buf 指向调用方要 `free` 的缓冲区，*out_len 是字节数
  * （实现取的是 strlen，所以应答正文里出现 \0 会让长度偏短，同一批的第 13 条）。
  * 失败返回 -1，*out_buf 置 NULL、*out_len 置 0。
@@ -126,8 +154,8 @@ int http_build_request(const char *hostname, const char *resource,
  * "等不到更多数据"那条路，返回 0 加一段已经收到的前缀（第 16 条）。
  *
  * 缺陷（照旧留在实现里，逐条修）：收应答是 O(n²)，每轮 strlen + strncat 都从头
- * 扫一遍已收的字节（README 第 6 节）；`timeval` 与 `fd_set` 不在循环里重建
- * （第 7、8 条）。
+ * 扫一遍已收的字节（README 第 6 节）。第 7、8 条（timeval 复用、fd_set 不重建）
+ * 2026-12-10 已关闭。
  */
 int http_collect_response(int fd, char **out_buf, size_t *out_len);
 

@@ -12,6 +12,62 @@
 
 ---
 
+## 2026-12-10
+
+### http-client（第二阶段第 6 天：第 6、7、8 条——标志字不再被覆盖，`select` 的等待状态每轮重建）
+
+三条都在"连上之后、读之前"这一小段里。放在一天做，是因为第 6 条要动一次接口、
+第 7、8 条共享同一段循环头，分开做会在同一处改两遍。
+
+- 第 6 条：`fcntl(sockfd, F_SETFL, O_NONBLOCK)` 是**覆盖**整个标志字。POSIX 对
+  `fcntl` 的 F_SETFL 规定是把文件状态标志"设为第三个参数的值"，不是按位或，
+  于是此前生效的 `O_ASYNC`、`O_DIRECT` 会被清掉。改为
+  `http_set_nonblock(int fd)`（`F_GETFL` → 按位或 `O_NONBLOCK` → `F_SETFL`，
+  失败返回 -1 并保留 `errno`），`http_create_socket` 调它、失败时关描述符。
+  同一行上的第二个问题一并关掉：原来 `fcntl` 的返回值被丢掉，设不成非阻塞时
+  调用方拿到的是一个"连着但仍然阻塞"的描述符。
+- 为什么第 6 条必须提成一个公开函数：**覆盖与按位或在刚建好的 socket 上结果一模
+  一样**。探针实测新 socket 的 `F_GETFL` 是 `0x2`，两种写法之后都是 `0x802`，
+  一位不差——观测面为零。把描述符经手一次才能验：`test_flags` 先给 socketpair 置
+  `O_ASYNC`（旧写法抹成 `0x802`），再拿一个以 `O_APPEND` 打开的普通文件
+  （旧写法把 `0x8402` 抹成 `0x8802`），socket 的 `sock_fcntl` 与通用 `setfl()`
+  两条内核路径各验一次。
+- 第 7、8 条：`fd_set` 与 `timeval` 的声明与初始化都挪进 `while` 循环。
+  `timeval` 有真差别——Linux 把它改写成"剩余时间"（`select(2)` 的 BUGS 一节写明），
+  复用后第二轮只剩"5 秒减去上一轮"，几轮归零、退化成纯轮询。修完 5 秒的含义从
+  "整次调用的总预算"变成"相邻两次数据之间最长等多久"（空闲超时），整次调用总时长
+  因此没有上界——这是一次语义变化，已写进 `httpclient.h` 与 README 第 3 节。
+  `fd_set` 在 Linux 上没有行为差别（`select` 只保留仍就绪的位，而这条描述符每轮
+  都就绪），只能靠变异间接证明用例在读它。
+- 新增 `tests/test_flags.c` 17 项、`tests/test_idle.c` 8 项，`make test` 47 → **72 项**。
+  `test_idle` 是唯一用 `fork` 的测试二进制：`http_collect_response` 会阻塞，
+  要"对端在另一时刻写字节"就得有第二个执行体；子进程 `_exit`、父进程 `alarm(30)`
+  兜住"永不返回"的坏实现。它也是唯一按秒计的，两项合计约 11 秒。
+- 构建上的一处例外：`test_idle` 要 `fork` / `waitpid` / `kill` / `nanosleep` /
+  `clock_gettime` / `alarm`，`-std=c11` 打开 `__STRICT_ANSI__` 后 glibc 不给任何
+  `_POSIX_C_SOURCE`（实测 4 条 error），所以 `Makefile` 只给这一个目标加
+  `-D_POSIX_C_SOURCE=200809L`（`IDLE_CPPFLAGS`）。库本身仍然零宏。
+
+验证：
+
+- 默认与加严（十二个 `-W`）构建各 0 警告；`make test` 72 项（7 + 22 + 8 + 10 + 17 + 8）
+  0 失败；`make check` 5 项；`make sanitize` 72 + 5 项无 ASan/UBSan 报告；
+  `nm -g --defined-only bin/libhttpclient.a` 恰好六个 `T`。
+- 旧实现对照：用 `git show HEAD:src/http-client/src/httpclient.c` 编出的库跑新用例，
+  `test_idle` 3 项 FAIL（15 字节 / 内容不符 / 耗时 5.0 秒）；`http_set_nonblock` 在
+  旧库里不存在，补一个"旧写法"的同名函数（`fcntl(fd, F_SETFL, O_NONBLOCK);
+  return 0;`）后 `test_flags` 6 项 FAIL。
+- 变异四处：①覆盖写法回退 → `test_flags` 4 项 FAIL（`test_idle` 全过，两条正交）；
+  ②`timeval` 挪出循环 → `test_idle` 3 项 FAIL；③重建里漏 `FD_SET` →
+  `test_idle` 5 项 FAIL；④`fd_set` 挪出循环 → **0 项 FAIL**，预期如此（见上）。
+- 整仓 `SKIP=mysql-client`：构建 0 警告；`make test` **1521 → 1546** 项
+  （基数是同一天从 `git archive HEAD` 导出的改动前那棵树跑出来的），
+  `make check` / `make sanitize` / `make bench` 全过（sanitize 无报告）。
+- 记录上一处数字口径：12-08 记的 1515、12-09 记的 1525 在本机都复现不出来
+  （1525 与实测 1521 差 4，来源未查清）。此后本节只写"先跑基线、再跑改后"的成对数字。
+
+---
+
 ## 2026-12-09
 
 ### http-client（第二阶段第 5 天：第 5 条——初始分配的容量与它的用途对齐）

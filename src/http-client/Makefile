@@ -5,7 +5,8 @@
 #   make            构建静态库与命令行工具（默认）
 #   make lib        只构建静态库 bin/libhttpclient.a
 #   make cli        只构建命令行工具 bin/http-client
-#   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为 / 描述符 / 分配容量，链接 libhttpclient.a）
+#   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为 / 描述符 / 分配容量 /
+#                   标志字 / 空闲超时，链接 libhttpclient.a；最后一份按秒计，约 11 秒）
 #   make check      跑命令行行为检查（缺参数、退出码、输出）
 #   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
 #   make bench      暂无可量的吞吐，打印原因后正常退出
@@ -46,6 +47,8 @@ TESTAPI  := $(OUT)/test_api
 TESTWIRE := $(OUT)/test_wire
 TESTFD   := $(OUT)/test_fd
 TESTALLOC := $(OUT)/test_alloc
+TESTFLAGS := $(OUT)/test_flags
+TESTIDLE  := $(OUT)/test_idle
 
 LIB_OBJ  := $(OUT)/httpclient.o
 CLI_OBJ  := $(OUT)/main.o
@@ -98,7 +101,26 @@ $(TESTALLOC): tests/test_alloc.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) \
 		-Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=realloc -o $@
 
-test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC)
+# test_flags 用 socketpair（<sys/socket.h>）与普通文件验标志字，只需要 fcntl / open
+# / unlink，都是无条件声明的，所以与其他测试二进制共用 CPPFLAGS。
+$(TESTFLAGS): tests/test_flags.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
+
+# test_idle 用 fork / waitpid / kill / nanosleep / clock_gettime / alarm，全部是
+# POSIX 接口；`usleep` 不走（它在 glibc 里藏在 __USE_MISC 之后，-std=c11 下不声明）。
+# 但**这一份二进制要 feature test macro**：-std=c11 打开了 __STRICT_ANSI__，
+# glibc 在严格模式下不给任何 _POSIX_C_SOURCE，于是 nanosleep / clock_gettime /
+# CLOCK_MONOTONIC / kill / fork / waitpid 全都不声明（实测：编译期 4 条 error）。
+# `-D_POSIX_C_SOURCE=200809L` 把它们放出来，而库本身仍然一个宏都不要——
+# 这条宏只加在这一个测试目标上，不要挪进全局 CPPFLAGS。
+# 代价：这一份二进制是整个 test 目标里唯一按秒计的（两项合计约 11 秒，
+# 见 tests/test_idle.c 的文件头）。
+IDLE_CPPFLAGS := $(CPPFLAGS) -D_POSIX_C_SOURCE=200809L
+
+$(TESTIDLE): tests/test_idle.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(IDLE_CPPFLAGS) $< $(LIB) -o $@
+
+test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE)
 	@echo
 	@$(TESTAPI)
 	@echo
@@ -107,6 +129,10 @@ test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC)
 	@$(TESTFD)
 	@echo
 	@$(TESTALLOC)
+	@echo
+	@$(TESTFLAGS)
+	@echo
+	@$(TESTIDLE)
 
 check: $(CLI)
 	@sh tests/smoke.sh $(CLI)
@@ -117,7 +143,7 @@ sanitize:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitize \
 		CFLAGS='$(CFLAGS) $(SAN_FLAGS)' sanitize-run
 
-sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC)
+sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE)
 	@echo "\n--- 接口与名字解析用例（ASan + UBSan）---"
 	@$(TESTAPI)
 	@echo "\n--- 请求字节与收尾行为用例（ASan + UBSan）---"
@@ -126,6 +152,10 @@ sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC)
 	@$(TESTFD)
 	@echo "\n--- 分配容量用例（ASan + UBSan）---"
 	@$(TESTALLOC)
+	@echo "\n--- 标志字用例（ASan + UBSan）---"
+	@$(TESTFLAGS)
+	@echo "\n--- 空闲超时用例（ASan + UBSan）---"
+	@$(TESTIDLE)
 	@echo "\n--- 命令行行为（ASan + UBSan）---"
 	@sh tests/smoke.sh $(CLI)
 

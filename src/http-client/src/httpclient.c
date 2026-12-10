@@ -3,7 +3,8 @@
  *
  * 实现来自 D:\7. http客户端请求\code\httprequest.c（2019 年的课程示例），
  * 2026-11-24 入库时是单文件程序，2026-12-05 拆出本文件与 include/httpclient.h，
- * 2026-12-06 又把"拼请求"与"收应答"各提成一个函数。
+ * 2026-12-06 又把"拼请求"与"收应答"各提成一个函数，2026-12-10 把"设非阻塞"
+ * 提成一个函数（`http_set_nonblock`）并把 select 的等待状态改成每轮重建。
  * 16 条已知缺陷见 README 第 8 节，按日期逐条修的过程见第 7 节。
  *
  * 入库时只做了"让它在 -Wall -Wextra -Wconversion 与加严旗标下零警告"所必需的改动，
@@ -50,6 +51,14 @@
 #define BUFFER_SIZE		4096
 
 /*
+ * `select` 每一轮等待的上限，单位秒。2026-12-10 起它的含义是"相邻两次数据之间
+ * 最长等多久"（第 7 条），不是"整次调用一共等多久"——所以这个值只出现在循环体里，
+ * 每一轮重新赋给一份新的 timeval。整次调用的总时长因此没有上界：只要对端每 5 秒
+ * 内还送一个字节，就一直收下去。这个语义由 tests/test_idle.c 的两个用例钉住。
+ */
+#define IDLE_TIMEOUT_SEC	5
+
+/*
  * 请求的格式串，也就是"请求字节长什么样"的唯一出处（README 第 3 节按它逐字节写）。
  * 写成相邻字符串字面量而不是行尾反斜杠续行：续行时行尾多一个空格会被悄悄拼进请求，
  * 肉眼看不出来（这是 2026-11-24 入库时就改掉的）。
@@ -88,6 +97,37 @@ char *http_host_to_ip(const char *hostname) {
 }
 
 /*
+ * 把描述符的文件状态标志设成"原来的标志 + O_NONBLOCK"，成功返回 0，失败返回 -1
+ * 并保留 `errno`（2026-12-10，第 6 条关闭）。
+ *
+ * 为什么不能只写 F_SETFL：POSIX 对 `fcntl` 的 F_SETFL 规定是把文件状态标志**设为**
+ * 第三个参数的值（"the file status flags ... shall be set to the value of the
+ * third argument"），不是按位或。原来的 `fcntl(sockfd, F_SETFL, O_NONBLOCK)`
+ * 因此是一次覆盖：在此之前生效的 O_ASYNC、O_DIRECT 等位会被清掉。描述符是刚建的
+ * socket 时这些位通常本来就是 0，所以覆盖与按位或在旧代码里看不出区别——但"通常"
+ * 不是契约，改成 F_GETFL | O_NONBLOCK 之后这一位从哪里来就不重要了。
+ *
+ * 为什么单独成为一个函数：这一条的差别（覆盖 vs 按位或）在"刚建的 socket"上没有
+ * 观测面——两种写法得到的标志字完全一样。要断言它，靶子必须是一个"已经带着别的
+ * 状态标志"的描述符，而那需要能把描述符交给本函数，不是 `http_create_socket`
+ * 内部那个刚建好、只被本模块持有的 socket。用例见 tests/test_flags.c：一个以
+ * O_APPEND 打开的普通文件，调用之后 O_APPEND 必须还在。
+ *
+ * 本函数对任何描述符都成立：socket 上 O_NONBLOCK 真正生效（非阻塞读写），普通文件
+ * 上该标志被内核接受但读写行为不变（`read` 对普通文件不会返回 EAGAIN），所以它既能
+ * 当库的组件，也能被用例拿别的描述符验证同一个语义。
+ */
+int http_set_nonblock(int fd) {
+
+	int flags = fcntl(fd, F_GETFL);
+	if (flags < 0) return -1;
+
+	if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+
+	return 0;
+}
+
+/*
  * 建一条到 ip:80 的 TCP 连接，成功后切成非阻塞并返回描述符。
  *
  * 失败一律返回 -1，`errno` 保留失败原因（2026-12-08）：
@@ -97,6 +137,10 @@ char *http_host_to_ip(const char *hostname) {
  *   - `connect()` 失败：描述符在这里关掉（原来不关，是第 10 条的一半）。
  *     关之前先存 errno、关之后写回：POSIX 允许 `close` 在失败时改写 errno，
  *     状态是"连接失败"这件事不能被 `close` 的副作用冲掉。
+ *   - 设非阻塞失败（2026-12-10）：同样关描述符、同样保存并写回 errno。这一段以前
+ *     是 `fcntl(sockfd, F_SETFL, O_NONBLOCK)` 一行，返回值被丢掉——设不成非阻塞时
+ *     调用方拿到的是一个"连上了但仍然是阻塞的"描述符，随后的 `recv` 会一直等到
+ *     对端发数据或断开。第 6 条的两个问题（覆盖标志字、不检查返回值）在这一行上。
  *
  * ip 为 NULL 时返回 -1（2026-12-07 加）。这一处是本条缺陷的解引用点：inet_addr 的
  * 形参按 POSIX 必须是"以 NUL 结尾的、标准点分十进制形式的字符串"，NULL 不是字符串，
@@ -122,7 +166,12 @@ int http_create_socket(char *ip) {
 		return -1;
 	}
 
-	fcntl(sockfd, F_SETFL, O_NONBLOCK);
+	if (http_set_nonblock(sockfd) != 0) {
+		int saved = errno;
+		close(sockfd);
+		errno = saved;
+		return -1;
+	}
 
 	return sockfd;
 
@@ -158,11 +207,12 @@ int http_build_request(const char *hostname, const char *resource,
 
 /*
  * 收应答：select 等可读 -> recv 一次最多 4096 字节 -> 追加到堆上的字符串，
- * 直到 recv 返回 0 或 select 等满 5 秒。函数体是 2026-12-05 那个 while 循环的
- * 原样搬移，唯一的语义改动是 recv 返回 -1 的处理（见下面第 4 条那段注释）。
+ * 直到 recv 返回 0 或 select 等满 IDLE_TIMEOUT_SEC 秒。函数体是 2026-12-05 那个
+ * while 循环的原样搬移，语义改动有两处：recv 返回 -1 的处理（第 4 条），以及
+ * 2026-12-10 把 select 的等待状态改成每轮重建（第 7、8 条，见循环头）。
  *
- * 照旧没有动的地方：timeval 与 fd_set 仍不在循环里重建（第 7、8 条）；
- * 追加仍是 strlen + strncat，也就是每轮从头扫一遍（性能一节说它是 O(n²)）。
+ * 照旧没有动的地方：追加仍是 strlen + strncat，也就是每轮从头扫一遍（性能一节
+ * 说它是 O(n²)）；`select` 返回 -1 仍与返回 0 走同一条路（第 16 条）。
  *
  * 初始分配与初始化在 2026-12-09 一并对齐（第 5 条关闭）：malloc(1) + result[0] = '\0'。
  * 原来那句是 malloc(sizeof(int)) + memset(result, 0, sizeof(int))——为"存一个空字符串"
@@ -178,15 +228,6 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len) {
 
 	char buffer[BUFFER_SIZE] = {0};
 
-	fd_set fdread;
-
-	FD_ZERO(&fdread);
-	FD_SET(fd, &fdread);
-
-	struct timeval tv;
-	tv.tv_sec = 5;
-	tv.tv_usec = 0;
-
 	/*
 	 * 第 5 条（2026-12-09 关闭）：容量按用途算，就是"一个空字符串"的 1 字节
 	 * （含结尾 NUL），不是 sizeof(int)。初始化也只写这 1 字节——写满 sizeof(int)
@@ -198,6 +239,33 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len) {
 	result[0] = '\0';
 
 	while (1) {
+
+		/*
+		 * 第 7、8 条（2026-12-10 关闭）：`fd_set` 与 `timeval` 每轮都重建。
+		 *
+		 * 第 8 条（fd_set）：POSIX 对 `select` 的规定是"返回时 fd_set 的内容未
+		 * 指定"（"the descriptor sets shall be modified"），Linux 只保留仍然就绪
+		 * 的位、BSD 会清空。原来只在进循环之前 `FD_ZERO` / `FD_SET` 一次，于是
+		 * 正确性取决于"这个描述符每一轮都还在就绪集合里"——在本模块里它确实一直
+		 * 就绪（对端关了就是 recv 返回 0，先 break 了），所以旧写法在 Linux 上是
+		 * 侥幸正确。把重建放进循环之后，"上一轮改了集合"不再是前提。
+		 *
+		 * 第 7 条（timeval）：Linux 的 `select` 会把 timeval 改写成"剩余时间"
+		 * （POSIX 说返回后内容未指定），`select(2)` 的 BUGS 一节专门列了这条并
+		 * 要求可移植代码每轮重新赋值。复用同一份 timeval 时，第二轮拿到的是
+		 * "5 秒减去上一轮实际等过的时间"，几轮之后归零，`select` 退化成纯轮询。
+		 * 下面每轮重新赋值，于是 IDLE_TIMEOUT_SEC 的含义变成"相邻两次数据之间
+		 * 最长等多久"，而不是"整次调用一共等多久"。这条语义在 tests/test_idle.c
+		 * 里用"对端每 1.8 秒送 5 字节、一共四块"钉住：旧写法在总量的第 5 秒就会
+		 * 放弃，丢掉第四块。
+		 */
+		fd_set fdread;
+		FD_ZERO(&fdread);
+		FD_SET(fd, &fdread);
+
+		struct timeval tv;
+		tv.tv_sec = IDLE_TIMEOUT_SEC;
+		tv.tv_usec = 0;
 
 		int selection = select(fd+1, &fdread, NULL, NULL, &tv);
 		if (!selection || !FD_ISSET(fd, &fdread)) {
