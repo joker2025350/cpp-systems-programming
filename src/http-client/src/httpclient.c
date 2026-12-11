@@ -4,7 +4,8 @@
  * 实现来自 D:\7. http客户端请求\code\httprequest.c（2019 年的课程示例），
  * 2026-11-24 入库时是单文件程序，2026-12-05 拆出本文件与 include/httpclient.h，
  * 2026-12-06 又把"拼请求"与"收应答"各提成一个函数，2026-12-10 把"设非阻塞"
- * 提成一个函数（`http_set_nonblock`）并把 select 的等待状态改成每轮重建。
+ * 提成一个函数（`http_set_nonblock`）并把 select 的等待状态改成每轮重建，
+ * 2026-12-11 让 select 的 -1 单独判为失败（EINTR 与真出错分开）。
  * 16 条已知缺陷见 README 第 8 节，按日期逐条修的过程见第 7 节。
  *
  * 入库时只做了"让它在 -Wall -Wextra -Wconversion 与加严旗标下零警告"所必需的改动，
@@ -208,11 +209,12 @@ int http_build_request(const char *hostname, const char *resource,
 /*
  * 收应答：select 等可读 -> recv 一次最多 4096 字节 -> 追加到堆上的字符串，
  * 直到 recv 返回 0 或 select 等满 IDLE_TIMEOUT_SEC 秒。函数体是 2026-12-05 那个
- * while 循环的原样搬移，语义改动有两处：recv 返回 -1 的处理（第 4 条），以及
- * 2026-12-10 把 select 的等待状态改成每轮重建（第 7、8 条，见循环头）。
+ * while 循环的原样搬移，语义改动有三处：recv 返回 -1 的处理（第 4 条）、
+ * 2026-12-10 把 select 的等待状态改成每轮重建（第 7、8 条，见循环头）、
+ * 2026-12-11 让 select 返回 -1 单独判为失败（第 16 条，见循环里那三路分支）。
  *
  * 照旧没有动的地方：追加仍是 strlen + strncat，也就是每轮从头扫一遍（性能一节
- * 说它是 O(n²)）；`select` 返回 -1 仍与返回 0 走同一条路（第 16 条）。
+ * 说它是 O(n²)）；`select` 只等这一个描述符，没有用 `poll` 或 `epoll`。
  *
  * 初始分配与初始化在 2026-12-09 一并对齐（第 5 条关闭）：malloc(1) + result[0] = '\0'。
  * 原来那句是 malloc(sizeof(int)) + memset(result, 0, sizeof(int))——为"存一个空字符串"
@@ -268,36 +270,70 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len) {
 		tv.tv_usec = 0;
 
 		int selection = select(fd+1, &fdread, NULL, NULL, &tv);
-		if (!selection || !FD_ISSET(fd, &fdread)) {
-			break;
-		} else {
 
-			memset(buffer, 0, (size_t)BUFFER_SIZE);
-			int len = (int)recv(fd, buffer, (size_t)BUFFER_SIZE, 0);
-			if (len == 0) { // disconnect
-				break;
-			}
+		/*
+		 * 第 16 条（2026-12-11 关闭）：-1 有自己的一条出口。
+		 *
+		 * POSIX 给 select 的三个返回值各定了含义：大于 0 是就绪的描述符个数，
+		 * 0 是等到超时，-1 是出错并置 errno。原来那句
+		 * `if (!selection || !FD_ISSET(fd, &fdread)) break;` 实际上只拦住了 0
+		 * （`!(-1)` 是 0，-1 在 C 里是真值），出错时会直接掉进下面的 recv——
+		 * 也就是把"出错"当成"可读"。于是描述符非阻塞时 recv 拿到 EAGAIN，
+		 * `len < 0` 那条路把已收的前缀 free 掉并报失败；描述符阻塞时 recv
+		 * 卡在那里等数据，空闲超时被整个绕过。12-06 记这条时把机制写成了
+		 * "出错也 break"，README 第 8 节第 16 条已更正。
+		 *
+		 * -1 内部还要再分两种，依据是 POSIX 列的 select 出错条件：
+		 *   - EINTR：被信号处理函数打断。POSIX 允许阻塞接口在这种情况下返回
+		 *     -1 并置 EINTR，含义是"没有任何数据状态变化"，所以重来一轮。
+		 *     重来不需要额外清理——fd_set 与 timeval 在循环头重建，result
+		 *     里已收的前缀也仍然有效。
+		 *   - 其余（EBADF / EINVAL / ENOMEM）：真出错。释放已收的前缀、返回
+		 *     -1，出参保持入口处置的 NULL / 0。errno 先存、free 之后写回：
+		 *     free 不保证不动 errno，而"select 为什么失败"是调用方唯一的线索。
+		 *
+		 * EINTR 不消耗空闲预算：信号不是数据，把它算进"相邻两次数据之间的
+		 * 间隔"会让一个定时器把超时无限往后推。代价是信号不断时整次调用的
+		 * 时长没有上界——这与"空闲超时"这个语义一致（见 httpclient.h）。
+		 */
+		if (selection < 0) {
+			if (errno == EINTR) continue;
 
-			/*
-			 * 第 4 条：原来这里没有这一行，len == -1 会被当成"追加 -1 字节"，
-			 * (size_t)len 变成 SIZE_MAX，长度回绕成 0，realloc(p, 0) 释放并
-			 * 返回 NULL，紧接着 strncat 写 NULL。给出返回值语义之后，recv
-			 * 的 -1 只能是失败——这就是修法本身，不是顺手改的。
-			 */
-			if (len < 0) {
-				free(result);
-				return -1;
-			}
-
-			char *grown = realloc(result, strlen(result) + (size_t)len + 1);
-			if (grown == NULL) {
-				free(result);
-				return -1;
-			}
-			result = grown;
-
-			strncat(result, buffer, (size_t)len);
+			int saved = errno;
+			free(result);
+			errno = saved;
+			return -1;
 		}
+
+		if (selection == 0) break;	/* 空闲超时：按"收完了"返回 */
+
+		if (!FD_ISSET(fd, &fdread)) break;	/* 集合里没有它，本轮无数据 */
+
+		memset(buffer, 0, (size_t)BUFFER_SIZE);
+		int len = (int)recv(fd, buffer, (size_t)BUFFER_SIZE, 0);
+		if (len == 0) { // disconnect
+			break;
+		}
+
+		/*
+		 * 第 4 条：原来这里没有这一行，len == -1 会被当成"追加 -1 字节"，
+		 * (size_t)len 变成 SIZE_MAX，长度回绕成 0，realloc(p, 0) 释放并
+		 * 返回 NULL，紧接着 strncat 写 NULL。给出返回值语义之后，recv
+		 * 的 -1 只能是失败——这就是修法本身，不是顺手改的。
+		 */
+		if (len < 0) {
+			free(result);
+			return -1;
+		}
+
+		char *grown = realloc(result, strlen(result) + (size_t)len + 1);
+		if (grown == NULL) {
+			free(result);
+			return -1;
+		}
+		result = grown;
+
+		strncat(result, buffer, (size_t)len);
 
 	}
 

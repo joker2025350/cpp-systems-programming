@@ -136,9 +136,11 @@ int http_build_request(const char *hostname, const char *resource,
 /*
  * 从 fd 读到对端关闭为止，把收到的字节拼成以 NUL 结尾的字符串。
  *
- * 结束条件只有两个：`recv` 返回 0（对端关闭，请求里的 Connection: close 保证了
- * 它一定会发生），或者 `select` 等满 5 秒。所以它**不解析应答**：没有状态行、
- * 没有头部、不认 Content-Length、不认 chunked（第 13 条）。
+ * 结束条件三个，返回码把三者分开（2026-12-11 起，第 16 条关闭）：`recv` 返回 0
+ * （对端关闭，请求里的 Connection: close 保证了它一定会发生）与 `select` 等满 5 秒
+ * （空闲超时）都返回 0，区别只在已经收到的字节数上；`select` 出错返回 -1。
+ * 所以它**不解析应答**：没有状态行、没有头部、不认 Content-Length、不认 chunked
+ * （第 13 条）。
  *
  * 5 秒的含义是**相邻两次数据之间**最长等多久（空闲超时），不是整次调用的总预算：
  * 2026-12-10 起 timeval 每轮重建，对端只要在 5 秒内再送一个字节，就一直收下去，
@@ -149,13 +151,16 @@ int http_build_request(const char *hostname, const char *resource,
  * （实现取的是 strlen，所以应答正文里出现 \0 会让长度偏短，同一批的第 13 条）。
  * 失败返回 -1，*out_buf 置 NULL、*out_len 置 0。
  *
- * 失败只有三种来源：初始分配失败、`recv` 返回 -1（ECONNRESET / EINTR 等）、
- * 追加时 realloc 失败。`select` 自己失败（返回 -1）**不算**失败——它走的是
- * "等不到更多数据"那条路，返回 0 加一段已经收到的前缀（第 16 条）。
+ * 失败有四种来源：初始分配失败、`recv` 返回 -1（ECONNRESET 等）、追加时 realloc
+ * 失败、`select` 返回 -1 且 `errno != EINTR`（EBADF / EINVAL / ENOMEM），此时
+ * `errno` 由本函数保留，已经收到的前缀被丢弃——"读到一半出错"不伪装成"读完了"。
+ * **EINTR 不算失败**：POSIX 允许 `select` 被信号处理函数打断并返回 -1，含义是
+ * "数据状态没有变化"，本函数重来一轮，且这次打断不消耗空闲预算（信号不是数据）。
+ * 代价是信号不断时总时长同样没有上界。
  *
  * 缺陷（照旧留在实现里，逐条修）：收应答是 O(n²)，每轮 strlen + strncat 都从头
  * 扫一遍已收的字节（README 第 6 节）。第 7、8 条（timeval 复用、fd_set 不重建）
- * 2026-12-10 已关闭。
+ * 2026-12-10 已关闭，第 16 条（`select` 的 -1 与 0 不区分）2026-12-11 已关闭。
  */
 int http_collect_response(int fd, char **out_buf, size_t *out_len);
 

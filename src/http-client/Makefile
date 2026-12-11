@@ -6,7 +6,8 @@
 #   make lib        只构建静态库 bin/libhttpclient.a
 #   make cli        只构建命令行工具 bin/http-client
 #   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为 / 描述符 / 分配容量 /
-#                   标志字 / 空闲超时，链接 libhttpclient.a；最后一份按秒计，约 11 秒）
+#                   标志字 / 空闲超时 / select 的返回值，链接 libhttpclient.a；
+#                   最后两份按秒计，合计约 12 秒）
 #   make check      跑命令行行为检查（缺参数、退出码、输出）
 #   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
 #   make bench      暂无可量的吞吐，打印原因后正常退出
@@ -49,6 +50,7 @@ TESTFD   := $(OUT)/test_fd
 TESTALLOC := $(OUT)/test_alloc
 TESTFLAGS := $(OUT)/test_flags
 TESTIDLE  := $(OUT)/test_idle
+TESTSELECT := $(OUT)/test_select
 
 LIB_OBJ  := $(OUT)/httpclient.o
 CLI_OBJ  := $(OUT)/main.o
@@ -106,21 +108,29 @@ $(TESTALLOC): tests/test_alloc.c $(LIB) | $(OUT)
 $(TESTFLAGS): tests/test_flags.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
 
-# test_idle 用 fork / waitpid / kill / nanosleep / clock_gettime / alarm，全部是
-# POSIX 接口；`usleep` 不走（它在 glibc 里藏在 __USE_MISC 之后，-std=c11 下不声明）。
-# 但**这一份二进制要 feature test macro**：-std=c11 打开了 __STRICT_ANSI__，
+# test_idle 与 test_select 都用 fork / waitpid / kill / nanosleep / clock_gettime，
+# 全部是 POSIX 接口；`usleep` 不走（它在 glibc 里藏在 __USE_MISC 之后，-std=c11 下
+# 不声明）。但**这两份二进制要 feature test macro**：-std=c11 打开了 __STRICT_ANSI__，
 # glibc 在严格模式下不给任何 _POSIX_C_SOURCE，于是 nanosleep / clock_gettime /
 # CLOCK_MONOTONIC / kill / fork / waitpid 全都不声明（实测：编译期 4 条 error）。
 # `-D_POSIX_C_SOURCE=200809L` 把它们放出来，而库本身仍然一个宏都不要——
-# 这条宏只加在这一个测试目标上，不要挪进全局 CPPFLAGS。
-# 代价：这一份二进制是整个 test 目标里唯一按秒计的（两项合计约 11 秒，
-# 见 tests/test_idle.c 的文件头）。
-IDLE_CPPFLAGS := $(CPPFLAGS) -D_POSIX_C_SOURCE=200809L
+# 这条宏只加在这两个测试目标上，不要挪进全局 CPPFLAGS。
+# test_select 另外还要 sigaction / setitimer / struct itimerval（<signal.h>、
+# <sys/time.h> 里，同样在 _POSIX_C_SOURCE 之后）。
+# 代价：这两份二进制按秒计（test_idle 约 11 秒，test_select 约 1 秒，
+# 见各自文件头）。
+POSIX_CPPFLAGS := $(CPPFLAGS) -D_POSIX_C_SOURCE=200809L
 
 $(TESTIDLE): tests/test_idle.c $(LIB) | $(OUT)
-	$(CC) $(CFLAGS) $(IDLE_CPPFLAGS) $< $(LIB) -o $@
+	$(CC) $(CFLAGS) $(POSIX_CPPFLAGS) $< $(LIB) -o $@
 
-test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE)
+# test_select 钉第 16 条：EINTR 之后必须重来（装无 SA_RESTART 的 SIGALRM 处理函数
+# + 200 ms 重复定时器），真出错（EBADF）必须返回 -1。第 16 条是"`select` 返回 -1
+# 与返回 0 走同一条路"，唯一确定的观测面是"打断之后还能不能收全"。
+$(TESTSELECT): tests/test_select.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(POSIX_CPPFLAGS) $< $(LIB) -o $@
+
+test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE) $(TESTSELECT)
 	@echo
 	@$(TESTAPI)
 	@echo
@@ -133,6 +143,8 @@ test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE)
 	@$(TESTFLAGS)
 	@echo
 	@$(TESTIDLE)
+	@echo
+	@$(TESTSELECT)
 
 check: $(CLI)
 	@sh tests/smoke.sh $(CLI)
@@ -143,7 +155,7 @@ sanitize:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitize \
 		CFLAGS='$(CFLAGS) $(SAN_FLAGS)' sanitize-run
 
-sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE)
+sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE) $(TESTSELECT)
 	@echo "\n--- 接口与名字解析用例（ASan + UBSan）---"
 	@$(TESTAPI)
 	@echo "\n--- 请求字节与收尾行为用例（ASan + UBSan）---"
@@ -156,6 +168,8 @@ sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(T
 	@$(TESTFLAGS)
 	@echo "\n--- 空闲超时用例（ASan + UBSan）---"
 	@$(TESTIDLE)
+	@echo "\n--- select 返回值用例（ASan + UBSan）---"
+	@$(TESTSELECT)
 	@echo "\n--- 命令行行为（ASan + UBSan）---"
 	@sh tests/smoke.sh $(CLI)
 

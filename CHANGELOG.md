@@ -12,6 +12,51 @@
 
 ---
 
+## 2026-12-11
+
+### http-client（第二阶段第 7 天：第 16 条——`select` 的 -1 有自己的出口）
+
+- 第 16 条：判断从 `if (!selection || !FD_ISSET(fd, &fdread)) break;` 拆成三路。
+  `selection < 0` 且 `errno == EINTR` 时重来一轮（POSIX：EINTR 表示被信号处理函数
+  打断，数据状态没变，可移植做法就是重试）；`selection < 0` 且其他 errno 时 `free`
+  前缀、返回 -1，`errno` 先存后写回（`free` 不保证不动它）；`selection == 0` 仍按
+  "收完了"返回。EINTR 不消耗空闲预算——信号不是数据，把它算进"相邻两次数据之间
+  的间隔"会让定时器把超时无限往后推（写进 `httpclient.h`，代价是信号不断时总时长
+  同样没有上界）。
+- **更正 12-06 记这条时写错的机制。** 原文说"`selection == -1` 时同样 `break`"，
+  实际 `!(-1)` 是 0（`-1` 在 C 里是真值），所以出错**不会** break，而是掉进下面那次
+  `recv`。毛病是"出错"被当成"可读"，兜底全靠 `recv` 跟着失败。后果两种，都实测：
+  描述符阻塞（测试里自建的回环连接）时 `recv` 卡住，**空闲超时被完全绕过**——
+  一次性 0.5 秒信号 + 对端静默 15 秒，旧实现 9 秒都没返回、被 `timeout 9` 杀掉
+  （退出码 124），新实现 5.51 秒返回；描述符非阻塞（`http_create_socket` 交出来的
+  真实形态）时 `recv` 立刻 EAGAIN，`len < 0` 那条路把**已收的 `abc` 丢掉**并报 -1。
+- 新增 `tests/test_select.c` 15 项，三组分工是三种观测面：EINTR 之后能不能收全
+  （返回 0 / 长度 5 / 内容 / 耗时 ≥ 0.9 秒，子进程睡 1 秒再写）、打断之前收到的
+  前缀还在不在（先把客户端设成 `O_NONBLOCK`，进调用前 `msleep(100)` 保证第一轮
+  `select` 看见 `abc`，断言最终是 `abcdef`）、真出错返回什么（刚关闭的 `/dev/null`
+  描述符 → EBADF，返回 -1 + 出参清空 + `errno` 保留）。第三组在新旧实现上都通过，
+  文件头里写明它钉契约、不冒充回归。`make test` 72 → **87 项**。
+- 构建：`test_select` 与 `test_idle` 一样要 feature test macro（`fork` /
+  `clock_gettime` / `sigaction` / `setitimer`），`Makefile` 里 `IDLE_CPPFLAGS` 改名
+  `POSIX_CPPFLAGS` 给两个目标共用。库本身仍然零宏。
+- 一处“必须有的兜底”得到验证：把 EINTR 分支改成"一律重来、不看 errno"后，
+  EBADF 上无限重试，进程被 `alarm` 杀掉（退出码 142），**不表现为 FAIL**——
+  没有 `alarm` 的话 `make test` 会挂住而不是失败。
+
+验证：
+
+- 默认与加严（十二个 `-W`）构建各 0 警告；`make test` 87 项（7 + 22 + 8 + 10 + 17 +
+  8 + 15）0 失败；`make check` 5 项；`make sanitize` 87 + 5 项无 ASan/UBSan 报告；
+  `nm -g --defined-only` 仍是六个 `T`（没有新增公开符号）。
+- 旧实现对照：`git show HEAD:…httpclient.c` 编出的库跑 `test_select`，**6 项 FAIL**
+  （两组 EINTR 各丢长度 / 内容 / 耗时三项；第一组 0.4 秒就报失败）。
+- 变异三处：去掉 EINTR 分支 → 6 项 FAIL；改成 `break`（当收完）→ 6 项 FAIL；
+  改成一律 `continue` → 退出码 142，不表现为 FAIL（见上）。
+- 整仓 `SKIP=mysql-client`：构建 0 警告；`make test` **1546 → 1561** 项（基线是同一天
+  从 `git archive HEAD` 导出的改动前那棵树），check / sanitize / bench 全过。
+
+---
+
 ## 2026-12-10
 
 ### http-client（第二阶段第 6 天：第 6、7、8 条——标志字不再被覆盖，`select` 的等待状态每轮重建）
