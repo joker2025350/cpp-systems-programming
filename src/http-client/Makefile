@@ -6,8 +6,8 @@
 #   make lib        只构建静态库 bin/libhttpclient.a
 #   make cli        只构建命令行工具 bin/http-client
 #   make test       构建并运行离线用例（接口 / 请求字节 / 收尾行为 / 描述符 / 分配容量 /
-#                   标志字 / 空闲超时 / select 的返回值，链接 libhttpclient.a；
-#                   最后两份按秒计，合计约 12 秒）
+#                   标志字 / 空闲超时 / select 的返回值 / 短写续写，全部链接
+#                   libhttpclient.a；带按秒计的用例，合计约 14 秒）
 #   make check      跑命令行行为检查（缺参数、退出码、输出）
 #   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
 #   make bench      暂无可量的吞吐，打印原因后正常退出
@@ -51,6 +51,7 @@ TESTALLOC := $(OUT)/test_alloc
 TESTFLAGS := $(OUT)/test_flags
 TESTIDLE  := $(OUT)/test_idle
 TESTSELECT := $(OUT)/test_select
+TESTSEND  := $(OUT)/test_send
 
 LIB_OBJ  := $(OUT)/httpclient.o
 CLI_OBJ  := $(OUT)/main.o
@@ -130,7 +131,15 @@ $(TESTIDLE): tests/test_idle.c $(LIB) | $(OUT)
 $(TESTSELECT): tests/test_select.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(POSIX_CPPFLAGS) $< $(LIB) -o $@
 
-test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE) $(TESTSELECT)
+# test_send 钉第 11 条（`send` 的短写）：靶子要把两端内核缓冲压到 4 KiB 再写
+# 128 KiB，"一次写不完"才是必然的；读端必须是独立执行体（否则父进程在"等可写"
+# 上停住，而那正是被测行为），所以也 fork。fork / waitpid / nanosleep /
+# clock_gettime / sigaction / setitimer 全在 POSIX_CPPFLAGS 之后，与另外两份共用。
+$(TESTSEND): tests/test_send.c $(LIB) | $(OUT)
+	$(CC) $(CFLAGS) $(POSIX_CPPFLAGS) $< $(LIB) -o $@
+
+test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE) $(TESTSELECT) \
+	$(TESTSEND)
 	@echo
 	@$(TESTAPI)
 	@echo
@@ -145,6 +154,8 @@ test: $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE) $(T
 	@$(TESTIDLE)
 	@echo
 	@$(TESTSELECT)
+	@echo
+	@$(TESTSEND)
 
 check: $(CLI)
 	@sh tests/smoke.sh $(CLI)
@@ -155,7 +166,8 @@ sanitize:
 	@$(MAKE) --no-print-directory OUT=$(OUT)/sanitize \
 		CFLAGS='$(CFLAGS) $(SAN_FLAGS)' sanitize-run
 
-sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE) $(TESTSELECT)
+sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(TESTIDLE) $(TESTSELECT) \
+	$(TESTSEND)
 	@echo "\n--- 接口与名字解析用例（ASan + UBSan）---"
 	@$(TESTAPI)
 	@echo "\n--- 请求字节与收尾行为用例（ASan + UBSan）---"
@@ -170,6 +182,8 @@ sanitize-run: all $(TESTAPI) $(TESTWIRE) $(TESTFD) $(TESTALLOC) $(TESTFLAGS) $(T
 	@$(TESTIDLE)
 	@echo "\n--- select 返回值用例（ASan + UBSan）---"
 	@$(TESTSELECT)
+	@echo "\n--- 短写续写用例（ASan + UBSan）---"
+	@$(TESTSEND)
 	@echo "\n--- 命令行行为（ASan + UBSan）---"
 	@sh tests/smoke.sh $(CLI)
 

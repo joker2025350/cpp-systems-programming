@@ -5,8 +5,9 @@
  * 2026-11-24 入库时是单文件程序，2026-12-05 拆出本文件与 include/httpclient.h，
  * 2026-12-06 又把"拼请求"与"收应答"各提成一个函数，2026-12-10 把"设非阻塞"
  * 提成一个函数（`http_set_nonblock`）并把 select 的等待状态改成每轮重建，
- * 2026-12-11 让 select 的 -1 单独判为失败（EINTR 与真出错分开）。
- * 16 条已知缺陷见 README 第 8 节，按日期逐条修的过程见第 7 节。
+ * 2026-12-11 让 select 的 -1 单独判为失败（EINTR 与真出错分开），
+ * 2026-12-12 把"写满一个缓冲区"提成一个函数（`http_send_all`，第 11 条）。
+ * 17 条已知缺陷见 README 第 8 节，按日期逐条修的过程见第 7 节。
  *
  * 入库时只做了"让它在 -Wall -Wextra -Wconversion 与加严旗标下零警告"所必需的改动，
  * 都是编译层面的事，输出字节与原始示例完全相同（历史记录，留在这里便于与原文对照）：
@@ -34,7 +35,9 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdint.h>
+#include <time.h>
 
+#include <sys/types.h>
 #include <sys/socket.h>
 #include <sys/select.h>
 #include <netinet/in.h>
@@ -58,6 +61,16 @@
  * 内还送一个字节，就一直收下去。这个语义由 tests/test_idle.c 的两个用例钉住。
  */
 #define IDLE_TIMEOUT_SEC	5
+
+/*
+ * 一次请求的写入阶段总共允许多久，单位毫秒（2026-12-12，第 11 条）。
+ *
+ * 与 IDLE_TIMEOUT_SEC 是两种语义，不要合并：收应答那边管的是"相邻两次数据之间
+ * 最长等多久"，整次调用没有上界（对端可能是一个很慢的流）；这边要写的字节数在
+ * 调用开始时就是已知的，所以给的是整次调用的上限。5 秒与收应答那边的单轮上限
+ * 取同一个量级，只是为了让两个数字不必分别记。
+ */
+#define SEND_TIMEOUT_MS		5000
 
 /*
  * 请求的格式串，也就是"请求字节长什么样"的唯一出处（README 第 3 节按它逐字节写）。
@@ -207,6 +220,150 @@ int http_build_request(const char *hostname, const char *resource,
 }
 
 /*
+ * 距离 deadline 还有多少毫秒。返回值 <= 0 表示预算已经用完。
+ *
+ * 用的是 C11 `<time.h>` 的 `timespec_get(&ts, TIME_UTC)`，不是 POSIX 的
+ * `clock_gettime(CLOCK_MONOTONIC)`：后者要 `-D_POSIX_C_SOURCE`，而本库从 2026-11-24
+ * 入库起就是"一个 feature test macro 都不要"（见 README 构建一节）。代价是 `TIME_UTC`
+ * 读的是墙上时钟，NTP 跳一下会让差值失真；这里的预算只有几秒，且只用来给"对端一直
+ * 不收"设一个上界，跳变影响的是一次失败要多等或少等一会儿，不是正确性。
+ *
+ * 夹到一小时是防 `int` 溢出：调用方把 `timeout_ms` 传成 INT_MAX 时，
+ * `deadline.tv_sec` 会落在几十年后，两个 `long long` 相减再转 `int` 是
+ * 实现定义的行为（C11 6.3.1.3p3），不如显式夹住。
+ */
+static int ms_left(const struct timespec *deadline) {
+
+	struct timespec now;
+	if (timespec_get(&now, TIME_UTC) != TIME_UTC) return 0;
+
+	long long ms = ((long long)deadline->tv_sec - (long long)now.tv_sec) * 1000LL
+		     + ((long long)deadline->tv_nsec - (long long)now.tv_nsec) / 1000000LL;
+
+	if (ms > 3600000LL) ms = 3600000LL;	/* 一小时 */
+	if (ms < 0LL) ms = -1;
+
+	return (int)ms;
+}
+
+/*
+ * 把 len 个字节全部写进 fd，短写就接着写，直到写完或预算耗尽（2026-12-12，
+ * 第 11 条关闭）。
+ *
+ * 为什么必须循环：POSIX 对 `send` 的规定是"成功时返回实际写出的字节数"，它允许
+ * **短写**——返回值小于请求长度，剩余字节没有进内核。只调一次而丢掉返回值，等于
+ * 把请求的后半截扔了；服务器收到的是半个请求行（或头部缺了一截），按 RFC 9112 §2.2
+ * 的报文语法解析失败，回 400 或者干脆等后续字节。回环上 4 KiB 以内几乎不会发生，
+ * 因为一次 `send` 的拷贝量远小于默认的发送缓冲；但"几乎不会"不是契约。
+ *
+ * 为什么短写之后要等：`http_create_socket` 交出来的描述符是 `O_NONBLOCK` 的
+ * （2026-12-10 起由 `http_set_nonblock` 设置），缓冲满了 `send` 不再阻塞，而是返回
+ * -1 并置 `EAGAIN`。所以要拿 `select` 等它可写——等的是"内核腾出了空间"，
+ * 不是"对端收到了"，这两件事之间隔着一段网络。
+ *
+ * timeout_ms 的语义：**整次调用的上限**（不是每一轮的上限，与收应答那边的
+ * 空闲超时不同——那边总时长没有上界，因为对端可能是一个很慢的流；这边要写的
+ * 字节数一开始就知道，总时长可以也应该有上界）。`<= 0` 表示不设上限，只在
+ * `select` 里无限期等可写，等价于"阻塞式发送"。
+ *
+ * 失败时返回 -1，`errno` 保留原因：
+ *   - `send` 的非 EAGAIN 错误（ECONNRESET、EPIPE 由调用处决定、EBADF 等）原样保留；
+ *   - `select` 真出错（EBADF / EINVAL / ENOMEM）原样保留；
+ *   - 预算耗尽时置 `ETIMEDOUT`。这一条不是哪个系统调用给的码——`send` 本身没有
+ *     超时概念（除非设 `SO_SNDTIMEO`，而那样 Linux 报的是 `EAGAIN`），"我等够了"
+ *     必须由本函数自己表达。选 `ETIMEDOUT` 而不是 `EAGAIN`：`EAGAIN` 在这个函数
+ *     的出口上不可能表示"暂时没空间，你再调一次"——那时函数还没返回——所以把
+ *     "预算用完"报成 `ETIMEDOUT` 与"暂时满"区分得开。
+ *   - `send` 返回 0 而 len > 0：不在 POSIX 给 `send` 列出的成功情形里（成功就是
+ *     返回写入的字节数），按失败处理，但不编一个 `errno` 出来，保持原值。
+ *
+ * 不处理 `SIGPIPE`：对端已经关闭时 `send` 会先发 `SIGPIPE`，默认动作是终止进程，
+ * 根本走不到返回 -1（第 17 条，2026-12-12 新记，未修）。
+ */
+int http_send_all(int fd, const void *buf, size_t len, int timeout_ms) {
+
+	if (buf == NULL && len > 0) return -1;
+	if (len == 0) return 0;
+
+	struct timespec deadline;
+	int bounded = 0;
+
+	if (timeout_ms > 0) {
+		if (timespec_get(&deadline, TIME_UTC) != TIME_UTC) return -1;
+
+		deadline.tv_sec += (time_t)(timeout_ms / 1000);
+		deadline.tv_nsec += (long)(timeout_ms % 1000) * 1000000L;
+		if (deadline.tv_nsec >= 1000000000L) {
+			deadline.tv_sec += 1;
+			deadline.tv_nsec -= 1000000000L;
+		}
+		bounded = 1;
+	}
+
+	const char *p = buf;
+	size_t sent = 0;
+
+	while (sent < len) {
+
+		ssize_t n = send(fd, p + sent, len - sent, 0);
+
+		if (n > 0) {
+			sent += (size_t)n;
+			continue;
+		}
+
+		/* EINTR：被信号处理函数打断，没有字节写出，重来一次即可。
+		 * 与收应答那边同一个判断，依据也一样（POSIX 允许阻塞接口在这种情况下
+		 * 返回 -1 并置 EINTR）。 */
+		if (n < 0 && errno == EINTR) continue;
+
+		if (n == 0) return -1;	/* 见文件头：不编 errno */
+
+		if (!(errno == EAGAIN || errno == EWOULDBLOCK)) return -1;
+
+		int wait_ms = -1;
+		if (bounded) {
+			wait_ms = ms_left(&deadline);
+			if (wait_ms <= 0) {
+				errno = ETIMEDOUT;
+				return -1;
+			}
+		}
+
+		fd_set wset;
+		FD_ZERO(&wset);
+		FD_SET(fd, &wset);
+
+		struct timeval tv;
+		struct timeval *ptv = NULL;
+		if (wait_ms > 0) {
+			tv.tv_sec = (time_t)(wait_ms / 1000);
+			tv.tv_usec = (suseconds_t)((wait_ms % 1000) * 1000);
+			ptv = &tv;
+		}
+
+		/*
+		 * `select` 的三个返回值在这里也要分开：> 0 是可写，0 是等满了
+		 * （此时预算已耗尽，因为 tv 就是按剩余量设的），-1 要么是 EINTR
+		 * 重来、要么是真出错。这套判断与收应答那边同形，但那边每轮重建
+		 * timeval 拿满 5 秒，这边按剩余预算递减。
+		 */
+		int rc = select(fd + 1, NULL, &wset, NULL, ptv);
+
+		if (rc < 0) {
+			if (errno == EINTR) continue;
+			return -1;
+		}
+		if (rc == 0) {
+			errno = ETIMEDOUT;
+			return -1;
+		}
+	}
+
+	return 0;
+}
+
+/*
  * 收应答：select 等可读 -> recv 一次最多 4096 字节 -> 追加到堆上的字符串，
  * 直到 recv 返回 0 或 select 等满 IDLE_TIMEOUT_SEC 秒。函数体是 2026-12-05 那个
  * while 循环的原样搬移，语义改动有三处：recv 返回 -1 的处理（第 4 条）、
@@ -348,7 +505,8 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len) {
  * 调用方负责 free。描述符在返回之前关掉（2026-12-08，第 10 条）。
  *
  * 三条失败路径各关一次，成功路径也关一次——一共四处，写成"拿不到就返回、
- * 其余都落到末尾"会漏掉中间那两条，所以干脆每一条出口自己关。
+ * 其余都落到末尾"会漏掉中间那两条，所以干脆每一条出口自己关。2026-12-12 起
+ * 又多了一条同类出口（发送阶段失败，第 11 条），形制与拼请求那条相同。
  */
 char * http_send_request(const char *hostname, const char *resource) {
 
@@ -379,7 +537,22 @@ char * http_send_request(const char *hostname, const char *resource) {
 		return NULL;
 	}
 
-	send(sockfd, buffer, (size_t)n, 0);
+	/*
+	 * 第 11 条（2026-12-12 关闭）：原来这一行是 `send(sockfd, buffer, (size_t)n, 0);`
+	 * ——返回值丢掉，短写的部分永久丢失。现在整段请求交给 `http_send_all`，
+	 * 它循环到写完或预算耗尽；失败时这里与拼请求失败那条出口同形：存 errno、
+	 * 关描述符、写回、返回 NULL。
+	 *
+	 * 失败为什么要返回 NULL 而不是"接着收应答"：半个请求发出去之后，对端要么
+	 * 等剩下的字节（直到它自己的超时），要么按 RFC 9112 §2.2 的报文语法回 400。
+	 * 两种都不是调用方要的结果，而"发送失败"这个原因比"收到了 400"更接近事实。
+	 */
+	if (http_send_all(sockfd, buffer, (size_t)n, SEND_TIMEOUT_MS) != 0) {
+		int saved = errno;
+		close(sockfd);
+		errno = saved;
+		return NULL;
+	}
 
 	char *result = NULL;
 	size_t len = 0;

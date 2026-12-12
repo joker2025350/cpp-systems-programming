@@ -12,6 +12,61 @@
 
 ---
 
+## 2026-12-12
+
+### http-client（第二阶段第 8 天，窗口收尾：第 11 条——写出阶段循环到写完）
+
+- 第 11 条：`send(sockfd, buffer, (size_t)n, 0);` 改成 `http_send_all(fd, buf, len,
+  timeout_ms)`。POSIX 对 `send` 的规定是成功时返回**实际写出的字节数**，允许短写；
+  原来丢掉返回值，剩下的字节无声消失，对端收到半个请求。描述符是 `O_NONBLOCK` 的，
+  缓冲满时 `send` 返回 -1 并置 `EAGAIN`，所以"循环到写完"必然包含"等可写"：
+  `select` 等到可写再续写，直到写完或预算耗尽（`SEND_TIMEOUT_MS` = 5000，整次调用
+  一个绝对截止时刻，每轮按剩余量设 `timeval`）。`EINTR` 重来一次且**不重置预算**；
+  预算耗尽返回 -1 并置 `ETIMEDOUT`——`send` 没有超时概念，出口上的 `EAGAIN` 也不
+  可能表示"你再调一次"（那时函数还没返回）。
+- 时间来源用 C11 `<time.h>` 的 `timespec_get(&ts, TIME_UTC)`，不用
+  `clock_gettime(CLOCK_MONOTONIC)`：后者要 `-D_POSIX_C_SOURCE`，而库这一侧从
+  11-24 起零宏。代价是 NTP 跳变会让差值失真，而这里只是给"对端一直不收"设上界。
+- 新增 `tests/test_send.c` 20 项，`make test` 87 → **107 项**。靶子先造出来：
+  两端 `SO_SNDBUF` / `SO_RCVBUF` 压到 4 KiB、写 64 KiB——一次 `send` 在物理上不可能
+  完成，第一组就断言这件事（`0 < n < 64 KiB`）。五组：短写自检、全部送达
+  （fork 读端 + FNV-1a 校验和）、预算为 0 时读端晚 300 ms 仍写完、对端不读时按
+  300 ms 预算报 `ETIMEDOUT`、60 ms 重复 `SIGALRM` 下预算不被延长。
+- 变异四处：短写不续写 → **9 项 FAIL**；`select` 的 EINTR 当失败 → 2 项 FAIL；
+  预算每轮重新起算 → **退出码 142，不表现为 FAIL**；`timeout_ms = 0` 当成立刻超时 →
+  2 项 FAIL。
+- 记第 17 条（未修）：`SIGPIPE` 没有屏蔽。对端已关闭时 `send` 会先投递 `SIGPIPE`，
+  该信号默认处置是 Term（`signal(7)` 的默认动作表），于是进程被杀死而不是拿到
+  `EPIPE` 返回值。修法倾向 `send` 加 `MSG_NOSIGNAL`（库不该改进程级信号处置），
+  与第 9 条（`connect` 无超时）同属"对端不配合"一路，排到下一轮。
+
+验证：
+
+- 默认与加严（十二个 `-W`）构建各 0 警告；`make test` 107 项（7 + 22 + 8 + 10 +
+  17 + 8 + 15 + 20）0 失败；`make check` 5 项；`make sanitize` 107 + 5 项无
+  ASan/UBSan 报告；`nm -g --defined-only` 从六个 `T` 变成七个（新增
+  `http_send_all`），`nm -u` 里仍没有 `printf`。
+- 整仓 `SKIP=mysql-client`：基线（同一天 `git archive HEAD` 导出的改动前那棵树）
+  **1561 → 1581** 项（+20 正好是本模块新增的）；构建 0 警告，check 123 项、
+  sanitize、bench 全过。
+
+### http-client（同日附带的两处用例修正，都是复验时撞出来的）
+
+- `tests/test_api.c` 的签名契约只有五个函数指针，而 README 从 12-10 起写着
+  "`http_set_nonblock` 补进来了"。代码追上文档：补进 `http_set_nonblock` 与
+  `http_send_all`，文件头写明这类"文档说验过、代码里没有"的偏差是怎么露出来的。
+- `tests/test_select.c` 第二组的时长断言零余量：起点取在 `msleep(100)` 之后，
+  期望耗时正好等于阈值 0.6 秒。改法是起点挪到等待之前 + 静默期 0.7 → 0.9 秒，
+  给出 300 ms 余量，方向也对（负载只会让耗时变大）。证据是两次：改后树在并发跑
+  `sanitize` 时失败过一次；连**改动前的基线树**（`git archive HEAD` 导出）也在
+  一次并发负载下以同一项失败、`make test` 停在 1075 项（退出码 2）——所以这不是
+  今天引入的回归，而是那条断言一直没有余量。
+- `test_send` 的载荷由 128 KiB 降到 64 KiB：4 KiB 的接收窗口把一次传输切成几十个
+  往返，Nagle 与延迟 ACK 让每个往返按几十毫秒走，128 KiB 要四秒、64 KiB 两秒，
+  仍是缓冲的 8 倍，"一次 `send` 写不完"这条前提不变。实测 `make test` 合计 15.1 秒。
+
+---
+
 ## 2026-12-11
 
 ### http-client（第二阶段第 7 天：第 16 条——`select` 的 -1 有自己的出口）

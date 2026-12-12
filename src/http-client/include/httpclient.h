@@ -1,19 +1,22 @@
 /*
  * httpclient.h —— http-client 模块的对外接口
  *
- * 六个函数。前三个对应一次 HTTP GET 的三个阶段，接下来两个是其中的两个步骤被
- * 单独暴露出来的形态（2026-12-06），最后一个是连接建立里的一步（2026-12-10）：
+ * 七个函数。前三个对应一次 HTTP GET 的三个阶段，接下来三个是其中的步骤被
+ * 单独暴露出来的形态（2026-12-06 两个、2026-12-10 一个、2026-12-12 一个）：
  *
  *   域名解析   http_host_to_ip       主机名 -> 点分十进制 IPv4 字符串（A 记录）
  *   连接建立   http_create_socket    建一条到 ip:80 的 TCP 连接，切成非阻塞
  *   请求与应答 http_send_request     发一个 GET，把应答字节原样收回
  *   拼请求     http_build_request    host + resource -> 请求字节（带长度上界）
+ *   写满一个   http_send_all         (buf, len) -> 全部写进描述符（短写续写）
  *   收应答     http_collect_response 描述符 -> 应答字节 + 长度
  *   设非阻塞   http_set_nonblock     描述符 -> 原有标志 | O_NONBLOCK
  *
- * 为什么后两个要单独存在：`http_send_request` 要连真实网络才有输入，用例控制不了
- * 它收到什么、发出什么。把"拼"与"收"各自变成一个纯函数式的步骤之后，请求字节可以
- * 与手写字面量逐字节比对，收尾行为可以用回环对端喂定长字节来断言——都不需要外网。
+ * 为什么后四个要单独存在：`http_send_request` 要连真实网络才有输入，用例控制不了
+ * 它收到什么、发出什么。把"拼"、"写"、"收"各自变成一个步骤之后，请求字节可以
+ * 与手写字面量逐字节比对，写出与收尾行为可以用回环对端喂定长字节来断言——都不
+ * 需要外网。`http_send_all`（2026-12-12）还多一层：它的靶子要一个"接收窗口小到
+ * 一次写不完"的对端，那只有独立的入口才能构造。
  *
  * 为什么 2026-12-10 又多一个：`fcntl(fd, F_SETFL, O_NONBLOCK)` 的错法是"覆盖整个
  * 标志字"，而覆盖与按位或在"刚建的 socket"上得到的标志字一模一样——没有观测面。
@@ -39,7 +42,8 @@
  * 调用约定四条，全部是对当前实现的描述，不是设计目标：
  *
  *   - 失败表示不统一。`http_host_to_ip` 用 `NULL`，`http_create_socket` 用 `-1`，
- *     `http_build_request` 与 `http_collect_response` 用 `-1` 加一份明确的出参；
+ *     `http_build_request` 与 `http_collect_response` 用 `-1` 加一份明确的出参，
+ *     `http_send_all` 用 `-1` 加 `errno`（它没有出参要清）；
  *     而 `http_send_request` **失败时也返回指针**（现在失败是 NULL，成功也仍可能
  *     是一块内容为空的缓冲区），因为它的返回值同时承担"缓冲区"与"应答字节"两个
  *     角色，调用方只看返回值分不清"对端什么都没回"和"发送失败"。
@@ -48,7 +52,8 @@
  *   - 三个解析/发送函数都不可重入。`http_host_to_ip` 依赖 `gethostbyname` 与
  *     `inet_ntoa` 的静态缓冲区（第 14 条）：同一线程里连着调两次，第一次拿到的
  *     字符串会被第二次覆盖；跨线程并发调用则连缓冲区本身都没有保护。
- *     `http_build_request` 与 `http_collect_response` 不碰任何静态存储，可重入。
+ *     `http_build_request`、`http_send_all` 与 `http_collect_response` 不碰任何
+ *     静态存储，可重入。
  */
 
 #ifndef HTTPCLIENT_H
@@ -106,6 +111,36 @@ int http_create_socket(char *ip);
  * （tests/test_flags.c）。
  */
 int http_set_nonblock(int fd);
+
+/*
+ * 把 buf 里的 len 个字节全部写进 fd：短写就接着写，直到写完或预算耗尽。
+ * 成功返回 0；失败返回 -1 并保留 `errno`（2026-12-12，第 11 条）。
+ *
+ * **为什么需要它。** POSIX 对 `send` 的规定是成功时返回实际写出的字节数，允许
+ * **短写**——返回 0 到 len 之间的任意值。原来那一行只调一次 `send` 且丢掉返回值，
+ * 写出多少算多少，剩下的字节无声消失，对端收到的是半个请求行或残缺的头部。
+ * `send` 只保证"写进内核缓冲"，不保证"对端收到"，更不保证"一次写完"。
+ *
+ * **短写之后为什么要等。** `http_create_socket` 交出来的描述符是 `O_NONBLOCK` 的，
+ * 缓冲满时 `send` 不阻塞，而是返回 -1 并置 `EAGAIN`；本函数用 `select` 等它可写
+ * 再续写。等的是"内核腾出空间"，与"对端收到了"隔着一段网络，两件事不能混。
+ *
+ * **timeout_ms 是整次调用的上限**，不是每一轮的上限：要写的字节数在入口处已知，
+ * 总时长可以也应该有上界。`<= 0` 表示不设上限（只在 `select` 里无限等可写）。
+ * 这一点与下面的 `http_collect_response` 不同——那边的 5 秒管的是"相邻两次数据
+ * 之间最长等多久"，整次调用没有上界，因为对端可能是一个很慢的流。
+ *
+ * 失败原因三种：`send` 的非 `EAGAIN` 错误（ECONNRESET / EBADF 等）、`select` 的
+ * 真出错（EBADF / EINVAL / ENOMEM），都原样保留 `errno`；预算耗尽时置
+ * `ETIMEDOUT`——这不是哪个系统调用给的码，`send` 本身没有超时概念（设
+ * `SO_SNDTIMEO` 时 Linux 报的是 `EAGAIN`），"我等够了"必须由本函数自己表达。
+ * `EINTR` 不算失败：POSIX 允许阻塞接口被信号打断并返回 -1，本函数重来一次，
+ * 且**不重置预算**（预算按墙上时钟算，信号不延长它）。
+ *
+ * 缺陷：没有屏蔽 `SIGPIPE`。对端已经关闭时 `send` 会先投递 `SIGPIPE`，默认动作
+ * 是终止进程，本函数根本走不到返回 -1（第 17 条，2026-12-12 新记，未修）。
+ */
+int http_send_all(int fd, const void *buf, size_t len, int timeout_ms);
 
 /*
  * 把一次 GET 的请求字节写进 out。不碰 socket、不碰网络、不分配内存。
@@ -167,16 +202,18 @@ int http_collect_response(int fd, char **out_buf, size_t *out_len);
 /*
  * 向 hostname:80 发一个 GET resource 请求，把应答字节原样收进一块堆内存返回。
  *
- * 现在是三步的组合：`http_host_to_ip` → `http_create_socket` →
- * `http_build_request` + `send` → `http_collect_response`。拼与收的逻辑都不再
- * 在这个函数里，"发一个请求"因此没有第一手的行为可断言——它的价值只在于把三步
- * 串起来，用例要断言的东西在另外三个函数上。
+ * 现在是四步的组合：`http_host_to_ip` → `http_create_socket` →
+ * `http_build_request` + `http_send_all` → `http_collect_response`。拼、写、收的
+ * 逻辑都不再在这个函数里，"发一个请求"因此没有第一手的行为可断言——它的价值只在
+ * 于把这四步串起来，用例要断言的东西在另外四个函数上。
  *
  * 返回：调用方负责 free；失败返回 NULL。名字解析失败（第 2 条）、连接建立失败
- * （第 1 条，2026-12-08 关闭）、拼请求装不下（第 3 条）都在这里表达成 NULL。
- * 描述符在返回之前关闭，成功与失败都一样（第 10 条，2026-12-08 关闭）。
+ * （第 1 条，2026-12-08 关闭）、拼请求装不下（第 3 条）、写出失败或超预算
+ * （第 11 条，2026-12-12 关闭）都在这里表达成 NULL。描述符在返回之前关闭，
+ * 成功与失败都一样（第 10 条，2026-12-08 关闭）。
  *
- * 缺陷：send 的返回值不检查，短写会丢字节（第 11 条）。
+ * 写入阶段的上限是 5 秒（`SEND_TIMEOUT_MS`），整次调用因此有了一个上界；
+ * `connect` 仍然没有超时（第 9 条），那一段按 TCP 的重传表退避。
  */
 char *http_send_request(const char *hostname, const char *resource);
 

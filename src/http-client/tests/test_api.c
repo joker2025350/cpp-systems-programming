@@ -1,5 +1,6 @@
 /*
- * test_api.c —— 拆库之后的接口检查（2026-12-05 建立，2026-12-07 补空输入）
+ * test_api.c —— 拆库之后的接口检查（2026-12-05 建立，2026-12-07 补空输入，
+ *              2026-12-12 把签名契约补齐到七个函数）
  *
  * 拆库那天没有可断言的报文级行为：请求仍在 http_send_request 内部用一行 sprintf 拼，
  * 应答仍在同一个函数的 while 循环里收。所以这里只钉住"拆分是否真的发生了"和本层
@@ -7,8 +8,11 @@
  * （tests/test_wire.c），本文件只把它们的签名一并纳入编译期契约。
  *
  * 编译期就已经完成的两件事，不占检查项：
- *   - 签名契约：五个函数各取进一个显式写出完整类型的函数指针里，形参个数、类型、
- *     返回类型任一处漂移都直接编译错误。
+ *   - 签名契约：七个函数各取进一个显式写出完整类型的函数指针里，形参个数、类型、
+ *     返回类型任一处漂移都直接编译错误。2026-12-12 补齐了两处：`http_set_nonblock`
+ *     （12-10 加的）与 `http_send_all`（12-12 加的）此前都不在这个契约里，文档却
+ *     写着"12-10 补进来了"——这类"文档说验过、代码里没有"的偏差只有在补第三个入口
+ *     时才会露出来，补的方式是让代码追上文档，不是删掉那句话。
  *   - 头文件自足与独立链接：本文件只 #include "httpclient.h"，链接的只有
  *     libhttpclient.a，不编译任何模块源码。头文件漏一个 include 就编不过；
  *     库里缺一个符号就链接失败。
@@ -63,11 +67,15 @@ int main(void) {
 	int (*p_create_socket)(char *) = http_create_socket;
 	char *(*p_send_request)(const char *, const char *) = http_send_request;
 	int (*p_build_request)(const char *, const char *, char *, size_t) = http_build_request;
+	int (*p_send_all)(int, const void *, size_t, int) = http_send_all;
 	int (*p_collect_response)(int, char **, size_t *) = http_collect_response;
+	int (*p_set_nonblock)(int) = http_set_nonblock;
 	(void)p_create_socket;
 	(void)p_send_request;
 	(void)p_build_request;
+	(void)p_send_all;
 	(void)p_collect_response;
+	(void)p_set_nonblock;
 
 	char *ip = p_host_to_ip("localhost");
 	check("localhost 能解析出地址", ip != NULL);

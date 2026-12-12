@@ -9,14 +9,15 @@
 "失败"在连接这一层表达清楚并消掉描述符泄漏，2026-12-09 把初始分配的容量与它的用途
 对齐（一个空字符串的 1 字节），2026-12-10 把关连接的那一步里的标志字操作提成函数
 （`http_set_nonblock`）并把 `select` 的等待状态改成每轮重建，2026-12-11 让 `select`
-的 -1 单独处置（EINTR 重来一轮、真出错返回 -1）。当前状态一句话：
-**`httpclient.h` 暴露六个函数，`main.c` 只链接 `libhttpclient.a`；请求字节、应答
+的 -1 单独处置（EINTR 重来一轮、真出错返回 -1），2026-12-12 让写出阶段循环到写完
+（`http_send_all`，短写不再丢字节）。当前状态一句话：
+**`httpclient.h` 暴露七个函数，`main.c` 只链接 `libhttpclient.a`；请求字节、应答
 收尾、名字解析失败、连接失败的 errno、描述符有没有还回去、初始分配要了多少字节、
-标志字里别的位有没有被抹掉、空闲超时的边界、`select` 被打断之后还能不能收全，
-这九件事都有能离线断言的入口，16 条已知缺陷里第 1、2、3、4、5、6、7、8、10、16 条
-已修——"会崩/会写坏内存"那一组清空，"语义错误"那一组只剩 `connect` 无超时与
-`send` 短写两条**（第 8 节）。第二阶段窗口是 2026-12-05 ~ 2026-12-12，按第 9 节的
-顺序逐日推进。
+标志字里别的位有没有被抹掉、空闲超时的边界、`select` 被打断之后还能不能收全、
+短写之后剩下的字节有没有接着写，这十件事都有能离线断言的入口，17 条已知缺陷里
+第 1、2、3、4、5、6、7、8、10、11、16 条已修——"会崩/会写坏内存"那一组清空，
+"语义错误"那一组只剩 `connect` 无超时一条**（第 8 节）。第二阶段窗口
+2026-12-05 ~ 2026-12-12 到此结束，窗口内没有做完的事列在第 9 节。
 
 ## 目录结构
 
@@ -24,9 +25,9 @@
 src/http-client/
 ├── Makefile                 all / lib / cli / test / check / sanitize / bench / clean
 ├── README.md                本文件
-├── include/httpclient.h     对外接口（6 个函数 + 调用约定）
+├── include/httpclient.h     对外接口（7 个函数 + 调用约定）
 ├── src/
-│   ├── httpclient.c         实现：域名解析、连接建立、设非阻塞、拼请求、收应答，不含 main
+│   ├── httpclient.c         实现：域名解析、连接建立、设非阻塞、拼请求、写满一个缓冲区、收应答，不含 main
 │   └── main.c               薄驱动：看参数、调库、把应答打到 stdout
 └── tests/
     ├── test_api.c           7 项：签名契约、名字解析、三处 NULL/解析失败（链接 libhttpclient.a）
@@ -36,6 +37,7 @@ src/http-client/
     ├── test_flags.c         17 项：F_SETFL 的覆盖语义（socket 上的 O_ASYNC、普通文件上的 O_APPEND）
     ├── test_idle.c          8 项：空闲超时是"每轮 5 秒"（fork 出慢速对端，按秒计，约 11 秒）
     ├── test_select.c        15 项：`select` 的 -1（EINTR 重来、前缀不丢、EBADF 返回 -1，约 1.7 秒）
+    ├── test_send.c          20 项：短写续写（4 KiB 缓冲写 64 KiB、预算与 EINTR，约 2.8 秒）
     └── smoke.sh             5 项：命令行行为（缺参数、退出码、无输出）
 ```
 
@@ -45,13 +47,14 @@ src/http-client/
 
 ## 对外接口
 
-六个函数。前三个是一次 GET 的三个阶段——名字解析 `http_host_to_ip`、连接建立
-`http_create_socket`、请求与应答 `http_send_request`；跟着两个是其中两个步骤被单独
-暴露出来的形态——`http_build_request`（host + resource + 容量 → 请求字节）与
-`http_collect_response`（描述符 → 应答字节 + 长度）；最后一个是连接建立里那一步
-`http_set_nonblock`（描述符 → 原有标志 | `O_NONBLOCK`，12-10）。签名、返回码、
-失败时出参的状态、内存所有权、可重入性都写在 `include/httpclient.h` 的注释里，
-那里是唯一权威；本文件不重复一遍，免得两处说法漂移。
+七个函数。前三个是一次 GET 的三个阶段——名字解析 `http_host_to_ip`、连接建立
+`http_create_socket`、请求与应答 `http_send_request`；跟着四个是其中几步被单独
+暴露出来的形态——`http_build_request`（host + resource + 容量 → 请求字节）、
+`http_send_all`（(buf, len) → 全部写进描述符，12-12）、`http_collect_response`
+（描述符 → 应答字节 + 长度）、`http_set_nonblock`（描述符 → 原有标志 |
+`O_NONBLOCK`，12-10）。签名、返回码、失败时出参的状态、内存所有权、可重入性都写在
+`include/httpclient.h` 的注释里，那里是唯一权威；本文件不重复一遍，免得两处说法
+漂移。
 
 前三个函数是 2026-12-05 拆库时的形态：它们本来就在那个单文件里，那天只做"搬进库 +
 改链接属性"，函数体一行未动。**真正缺的两个入口是拼请求与收应答**，它们当时还在
@@ -76,8 +79,14 @@ O_NONBLOCK)` 把标志字整个覆盖掉（POSIX 规定 F_SETFL 是"设为"，�
 只有把描述符交进一个独立函数、拿"已经带着别的标志位"的描述符去喂它，才看得出
 差别（`test_flags`，17 项）。后两条不需要新接口，但需要时间：`test_idle` 用 `fork`
 出来的慢速对端，对端分四块、每块间隔 1.8 秒——旧写法在总量的第 5 秒就放弃，
-丢掉第四块；新写法每轮重新起算，拿全 20 字节。这份二进制约 11 秒，是 `make test`
-里唯一按秒计的。
+丢掉第四块；新写法每轮重新起算，拿全 20 字节。这一天加进来的两份二进制都要按秒计
+（`test_idle` 约 11 秒）。
+
+12-12 关掉第 11 条：写入阶段从"调一次 `send` 且不看返回值"改成 `http_send_all`
+（循环续写 + `select` 等可写 + 整次调用一个预算）。它需要一个新入口，理由与
+`http_set_nonblock` 那次同形：**短写只在"内核缓冲装不下这次要写的量"时发生**，
+而模块真实发出去的请求只有几十字节，压不进那个条件；用例必须能自己挑靶子（两端
+缓冲压到 4 KiB、写 64 KiB），才看得见"一次写不完"（`test_send`，20 项）。
 
 有两条约定是从实现里读出来、而不是设计出来的，用之前必须知道：
 
@@ -166,6 +175,27 @@ Connection: close\r\n
 阻塞的（`http_create_socket` 交出来的真实形态），`recv` 立刻返回 EAGAIN，`len < 0`
 那条路把**已经收到的字节 `free` 掉**并报失败。
 
+**写数据这一侧**（`http_send_all`，2026-12-12）：`send` 成功时返回**实际写出的
+字节数**，它允许短写——返回值小于请求长度，剩下的字节没有进内核。描述符是
+`O_NONBLOCK` 的，缓冲满了之后 `send` 不阻塞，而是返回 -1 并置 `EAGAIN`；所以写法是
+"能写多少写多少 → 满了就用 `select` 等可写 → 再写"，直到写完或预算耗尽。
+
+这里有两个"超时"语义，形状不同，不要混：
+
+| | 位置 | 语义 | 总时长 |
+|---|---|---|---|
+| `IDLE_TIMEOUT_SEC` = 5 秒 | 收应答 | 每轮 `timeval` 重建，管"相邻两次数据之间最长等多久" | 无上界（对端一直在送就一直收） |
+| `SEND_TIMEOUT_MS` = 5000 | 写请求 | 一个绝对截止时刻，每轮按**剩余量**设 `timeval` | 有上界 |
+
+差别来自"要处理多少字节是不是事先知道"：收的时候对端可能发一个很长的流，写成总预算
+会在正常的大应答上误伤；写的时候长度在入口就已知，总时长可以也应该有界。`EINTR`
+在两边都**不重置**预算：信号不是数据，让它延长超时等于让一个定时器把超时无限往后推。
+
+预算耗尽时返回 -1 并且 `errno = ETIMEDOUT`。这不是哪个系统调用给的码——`send` 本身
+没有超时概念（设 `SO_SNDTIMEO` 时 Linux 报的也是 `EAGAIN`），"我等够了"只能由这个
+函数自己表达；而出口上的 `EAGAIN` 不可能表示"暂时没空间，你再调一次"（那时函数还
+没返回），所以两者用不同的码区分。
+
 **应答不解析。** 拿到的字节流原样返回，`main` 用 `printf("%s")` 打出来。状态行、
 头部字段、`Content-Length`、chunked 解码一概不处理（第 8 节第 13 条）。
 
@@ -177,9 +207,10 @@ make              # 静态库 bin/libhttpclient.a + 命令行 bin/http-client
 make lib          # 只建库
 make cli          # 只建命令行（链接 libhttpclient.a，不重编模块源码）
 make test         # test_api + test_wire + test_fd + test_alloc + test_flags + test_idle
-                  # + test_select
-                  # （7 + 22 + 8 + 10 + 17 + 8 + 15 = 87 项，进程内，回环 TCP，不出网；
-                  #   约 13 秒，时间都花在 test_idle 与 test_select 的按秒用例上）
+                  # + test_select + test_send
+                  # （7 + 22 + 8 + 10 + 17 + 8 + 15 + 20 = 107 项，进程内，回环 TCP，
+                  #   不出网；约 15 秒，时间都花在 test_idle / test_select / test_send
+                  #   的按秒用例上）
 make check        # tests/smoke.sh（5 项，命令行行为）
 make sanitize     # ASan + UBSan 重建并跑 test + check，产物在 bin/sanitize/
 make bench        # 暂无吞吐可量，打印原因
@@ -206,12 +237,13 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 这次是编译一遍确认的，不是推断的。2026-12-10 加进来的 `http_set_nonblock` 只用到
 `fcntl` / `F_GETFL` / `O_NONBLOCK`，`<fcntl.h>` 无条件提供，库这一侧仍然零宏。
 
-**例外是两份测试二进制：`tests/test_idle.c` 与 `tests/test_select.c`。** 它们要
+**例外是三份测试二进制：`tests/test_idle.c`、`tests/test_select.c` 与
+`tests/test_send.c`。** 它们要
 `fork` / `waitpid` / `kill` / `nanosleep` / `clock_gettime` / `CLOCK_MONOTONIC` /
-`alarm`，`test_select` 另外还要 `sigaction` / `sigemptyset` / `setitimer` /
+`alarm`，后两份另外还要 `sigaction` / `sigemptyset` / `setitimer` /
 `struct itimerval`，全是 POSIX 接口，而 `-std=c11` 打开了 `__STRICT_ANSI__`、glibc
 在严格模式下不给任何 `_POSIX_C_SOURCE`（实测：编译期 4 条 error，
-`CLOCK_MONOTONIC` 未声明）。所以 `Makefile` 只给这两个目标加
+`CLOCK_MONOTONIC` 未声明）。所以 `Makefile` 只给这三个目标加
 `-D_POSIX_C_SOURCE=200809L`（`POSIX_CPPFLAGS`），不要挪进全局 `CPPFLAGS`——库本身
 不需要它，加了只是掩盖"库里到底依赖什么"。
 
@@ -221,23 +253,24 @@ gcc 11.4.0 / glibc 2.35 上都是零警告：不给任何宏、只给 `-D_POSIX_
 
 ## 测试与验证
 
-环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-11
+环境：内网 Ubuntu 22.04.5，Linux 6.8.0-149 / gcc 11.4.0 / 16 线程。下表是 2026-12-12
 的复测结果；11-24 入库那次只有 `smoke.sh` 的 5 项，12-05 拆库后是 3 + 5 项，
 12-06 是 25 项，12-07 是 29 项，12-08 是 37 项，12-09 是 47 项，12-10 是 72 项，
-12-11 起是 87 项。
-12-10 与 12-11 两天的复测跑在 WSL2 里的同版本 Ubuntu 22.04（gcc 11.4.0 / 内核 6.18）——
-内网服务器这两天 22 端口都是握手前就被对端关闭（`kex_exchange_identification:
-Connection closed by remote host`），不是凭据问题；11-27 记过同一处置办法，
-WSL 是备用验证机，编译器版本与服务器一致。
+12-11 是 87 项，12-12 起是 107 项。
+12-10 起的复测跑在 WSL2 里的同版本 Ubuntu 22.04（gcc 11.4.0 / 内核 6.18）——内网
+服务器这几天 22 端口都是握手前就被对端关闭（`kex_exchange_identification:
+Connection closed by remote host`），而 12-12 的直接原因是本机所在网段又变成了
+`192.168.1.x`（服务器固定在 `192.168.31.191`，不同网段不可达）。11-27 记过同一处置
+办法，WSL 是备用验证机，编译器版本与服务器一致。
 
 | 项目 | 结果 |
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（在默认三项之上再加 `-Wsign-conversion -Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes`，合计十二个 `-W`） |
-| `make test` | **87 项**，0 失败（`tests/test_api.c` 7 项 + `tests/test_wire.c` 22 项 + `tests/test_fd.c` 8 项 + `tests/test_alloc.c` 10 项 + `tests/test_flags.c` 17 项 + `tests/test_idle.c` 8 项 + `tests/test_select.c` 15 项，都只链接 `libhttpclient.a`） |
+| `make test` | **107 项**，0 失败（`tests/test_api.c` 7 项 + `tests/test_wire.c` 22 项 + `tests/test_fd.c` 8 项 + `tests/test_alloc.c` 10 项 + `tests/test_flags.c` 17 项 + `tests/test_idle.c` 8 项 + `tests/test_select.c` 15 项 + `tests/test_send.c` 20 项，都只链接 `libhttpclient.a`） |
 | `make check` | **5 项**，0 失败（`tests/smoke.sh`） |
-| `make sanitize` | 0 条警告，87 + 5 项全过，无 ASan/UBSan 报告 |
-| 库的符号 | `nm -g --defined-only bin/libhttpclient.a` 恰好六个 `T`：`http_host_to_ip` / `http_create_socket` / `http_set_nonblock` / `http_build_request` / `http_collect_response` / `http_send_request`；`nm -u` 里没有本模块自己的符号 |
+| `make sanitize` | 0 条警告，107 + 5 项全过，无 ASan/UBSan 报告 |
+| 库的符号 | `nm -g --defined-only bin/libhttpclient.a` 恰好七个 `T`：`http_host_to_ip` / `http_create_socket` / `http_set_nonblock` / `http_build_request` / `http_send_all` / `http_collect_response` / `http_send_request`；`nm -u` 里没有本模块自己的符号，也没有 `printf` |
 | 变异检验（12-06） | 三处变异分别命中 2 / 5 / 崩溃：`cap` 边界 `>=` 改 `>` 命中 2 项，`*out_len` 除以 2 命中 5 项，去掉 `len < 0` 那条守卫则进程直接 abort（`free(): double free detected in tcache 2`，退出码 134） |
 | 变异检验（12-07） | 三处 NULL 守卫逐个删掉，三处都被抓住，但**没有一条表现为 FAIL**：删 `http_send_request` 的 `ip` 守卫 → 退出码 134（`-1` 被当描述符送进 `FD_SET`，`1UL << (-1 % 64)` 是负移位，UBSan 报 `shift exponent -1 is negative`，fortify 版 `__chk_fail` 终止）；删 `http_create_socket` 的 `ip` 守卫 → 段错误（`inet_addr(NULL)`）；删 `http_host_to_ip` 的 `hostname` 守卫 → 段错误（`gethostbyname(NULL)` 在 glibc 内部解引用） |
 | 变异检验（12-08） | 三处：删 `socket()` 的返回值检查 → `EMFILE` 那 1 项 FAIL（返回值分辨不出来，只有 errno 能）；删 `connect` 失败分支的 `close` → 2 项 FAIL（两处描述符计数）；删组合层的 `sockfd < 0` → 退出码 134，**不表现为 FAIL**（同 12-07 的 `FD_SET(-1)`） |
@@ -253,13 +286,15 @@ WSL 是备用验证机，编译器版本与服务器一致。
 | 真实请求（回环） | 临时副本把端口从 80 改成 8080（其余逐字节相同）：假服务器收到的仍是 `GET /doc.txt HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n\r\n`，回一份 `Content-Length: 5` 的应答，客户端原样取回 |
 | 对端 RST（回环） | 同一条临时副本，假服务器 accept 后 `SO_LINGER(1,0)` 关闭：默认构建与 ASan 构建都以退出码 2 结束、stderr 一行说明，不再崩溃——11-24 在这一条上段错误 |
 | 解析失败（真实域名） | `./bin/http-client nonexistent.invalid /`：12-07 之前退出码 139（ASan 报 `SEGV` 在 `inet_addr`），现在是退出码 2 加 stderr 一行，ASan 构建同样干净 |
-| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` 1561 项、`make check` / `make sanitize` / `make bench` 全过（sanitize 下无 ASan/UBSan 报告） |
+| 变异检验（12-12，四处） | ①短写不续写（`sent += len`，等于旧的单次 `send` 语义）→ **9 项 FAIL**（字节数、校验和、超时那三组的全部断言，因为函数立刻返回）；②`select` 的 EINTR 当失败 → 2 项 FAIL；③预算每轮重新起算（`wait_ms = timeout_ms`）→ **退出码 142，不表现为 FAIL**（循环永不返回，被处理函数里那道 `_exit(142)` 兜住）；④`timeout_ms = 0` 当成立刻超时 → 2 项 FAIL |
+| 旧实现跑新用例（12-12） | 做不了：改动之前的库里没有 `http_send_all`，`test_send` 链接期就缺符号。所以"旧行为"由变异 ① 表示——把第一笔写出的字节数当成全部，正是旧代码丢掉返回值之后的语义 |
+| 整仓 `SKIP=mysql-client` | 构建 0 警告；`make test` **1581 项**、`make check` 123 项、`make sanitize` / `make bench` 全过（sanitize 下无 ASan/UBSan 报告） |
 
-1561 是按各模块自报的汇总行（`检查项 N，失败 M` 与 `N 项检查，0 项失败` 两种格式）
-相加得到的。**基数是同一天从 `git archive HEAD` 导出的改动前那棵树里跑出来的 1546**，
-本模块 72 → 87 项（+15）正好对上。此前记在这里的 1024、1525 两个值都复现不出来
+1581 是按各模块自报的汇总行（`检查项 N，失败 M` 与 `N 项检查，0 项失败` 两种格式）
+相加得到的。**基数是同一天从 `git archive HEAD` 导出的改动前那棵树里跑出来的 1561**，
+本模块 87 → 107 项（+20）正好对上。此前记在这里的 1024、1525 两个值都复现不出来
 （1525 与实测差 4，差值来源未查清），所以这张表只写能在同一台机器上重算的数字：
-先跑基线、再跑改后，两个数一起出现。1546 本身也是这么来的（12-10 的基线是 1521、
+先跑基线、再跑改后，两个数一起出现。1561 本身也是这么来的（12-10 的基线是 1521、
 改后 1546；12-11 的基线正是 1546）。
 
 这台机器上**外网 HTTP 不能用作证据**：DNS 走 Clash 的 fake-IP，`getent hosts
@@ -268,11 +303,11 @@ example.com` 得到 `198.18.0.190`，TCP 能建立但对端零字节返回，于
 这一点上完全相同（改动前后各跑一次，输出一致），所以它不是 12-08 引入的，
 成功路径的实测一律放在回环上。
 
-**这 87 项各自钉住什么。** `test_api` 七项：六个函数的签名契约（写进显式类型的
+**这 107 项各自钉住什么。** `test_api` 七项：七个函数的签名契约（写进显式类型的
 函数指针里，漂移就编不过；`http_build_request` / `http_collect_response` 是 12-07
-补进来的，`http_set_nonblock` 是 12-10 补进来的）、`localhost` 经 `/etc/hosts`
-解析成 `127.0.0.1`、"两次调用共用一块静态缓冲区"（第 14 条的可观测形式）、
-以及第 2 条的四项空输入（见下）。它是本模块唯一碰 NSS 的路径：glibc 的 NSS
+补进来的，`http_set_nonblock` 是 12-10，`http_send_all` 是 12-12）、`localhost` 经
+`/etc/hosts` 解析成 `127.0.0.1`、"两次调用共用一块静态缓冲区"（第 14 条的可观测
+形式）、以及第 2 条的四项空输入（见下）。它是本模块唯一碰 NSS 的路径：glibc 的 NSS
 顺序里 files 在 dns 之前，`localhost` 不会发出查询。
 
 第 2 条那四项的输入各不相同，因为"NULL 不崩"和"解析失败不崩"是两件事：
@@ -368,19 +403,46 @@ Linux 专有的，比"读一遍源码，我记得关了"可靠——每次构建
   挂 200 ms 重复定时器。断言：对端正常退出、调用期间至少被打断一次（夹具自检）、
   返回 0 且长度 5、内容逐字节相同、耗时 ≥ 0.9 秒（旧实现在 0.4 秒就报失败）、
   耗时 < 10 秒。
-- **前缀不许丢**（4 项）：同一条连接先送 `abc`、静默 0.7 秒、再送 `def` 并关闭；
+- **前缀不许丢**（4 项）：同一条连接先送 `abc`、静默 0.9 秒、再送 `def` 并关闭；
   客户端描述符设成 `O_NONBLOCK`（`http_create_socket` 交出来的真实形态），定时器
   在静默期打断。进调用前先 `msleep(100)`，保证第一轮 `select` 一定看得见 `abc`——
   少了这一步，第一次信号可能落在"一个字节都没收到"的时候，这一组就退化成第一组，
-  而"前缀被丢弃"根本没被踩到。断言最终内容是 `abcdef`。
+  而"前缀被丢弃"根本没被踩到。断言最终内容是 `abcdef`。**起点（`clock_gettime`）
+  取在那次 `msleep(100)` 之前**：取在之后的话，期望耗时正好是"静默期减去 100 ms"，
+  与 0.6 秒的阈值没有余量，并发负载下会闪失败（12-12 撞到过一次，见第 7 节）。
 - **真出错返回 -1**（5 项）：拿一个刚关闭的 `/dev/null` 描述符进来，`select` 以
   EBADF 失败。调用前用 `fcntl(F_GETFD)` 自检"这个编号此刻确实是关的"。断言返回
   -1、出参置空、`errno == EBADF`。**这一组在新旧实现上都通过**（旧实现也是在
   `recv` 上拿到 EBADF 才返回 -1），它钉操作契约，回归由前两组钉。
 
-**仍然钉不住的是什么。** 五条：①`send` 的短写（第 11 条）——回环上 4 KiB 以内不会
-发生，要构造需要把对端接收窗口压到极小；②`connect` 无超时（第 9 条）——断言它要
-等两三分钟；③**收到一半再收到 EBADF**（第 16 条的一半）——要把描述符从另一个执行体
+`test_send` 20 项（12-12 新增），钉第 11 条。核心是**把"一次写不完"变成必然**：
+两端各把内核缓冲压到 4 KiB（`SO_SNDBUF` / `SO_RCVBUF`），再写 64 KiB——一次
+`send` 在物理上不可能完成，循环必须转过十几圈。五组：
+
+- **短写靶子自检**（2 项）：同一份配置下裸调一次 `send`，断言 `n > 0` 且
+  `n < 64 KiB`。没有这一项，后面几组可能在"其实一次就写完了"的机器上通过。
+  两项分开断言是因为 `n == -1`（EAGAIN）也说明"没写完"，却看不出"短写"这个形态。
+- **64 KiB 全部送达**（5 项）：`fork` 一个读端子进程（它必须同时读——父进程会在
+  "等可写"上停住，而那正是被测行为），父进程用 5000 ms 预算写完；子进程把收到的
+  字节数与 FNV-1a 校验和通过管道交回。断言返回 0、子进程正常退出、收到了报告、
+  字节数等于 65536、校验和相等。
+- **预算为 0 = 不设上限**（3 项）：读端子进程晚 300 ms 才开始读，父进程传
+  `timeout_ms = 0`，期间在 `select` 里无限等可写。这一项钉的是那个分支：把
+  `<= 0` 也当成"立刻超时"照样能过上一组。
+- **对端不读：按预算失败**（3 项）：同进程里那个 `accept` 出来的描述符一个字节都不
+  读，预算 300 ms。断言返回 -1、`errno == ETIMEDOUT`、耗时落在 0.25 ~ 1.5 秒。
+- **预算不被 EINTR 延长**（4 项）：挂一个没有 `SA_RESTART` 的 60 ms 重复 `SIGALRM`，
+  预算 600 ms。断言至少被打断一次（夹具自检）、仍然按预算失败、耗时 ≥ 0.55 秒
+  （没有在第一次信号就报错）、< 1.6 秒（预算没有被信号一次次重置）。
+- **入参边界**（3 项）：`len == 0` 返回 0 且不碰描述符、`buf == NULL` 而 `len > 0`
+  返回 -1、`fd = -1` 时返回 -1 且 `errno == EBADF`（这个码是内核给的，不是本函数
+  编的）。
+
+**仍然钉不住的是什么。** 五条：①**真实请求路径上的短写**——`http_send_request` 的
+请求只有几十字节，要让它短写就得把发送缓冲压到比请求还小，那已经不是同一份代码的
+常规形态；`test_send` 验的是"循环本身正确"，请求路径的正确性来自"它现在走这条循环"
+这一事实，不能声称端到端验过短写；②`connect` 无超时（第 9 条）——断言它要等两三
+分钟；③**收到一半再收到 EBADF**（第 16 条的一半）——要把描述符从另一个执行体
 关掉，而"关掉一个正被 `select` 盯着的描述符"在 POSIX 里未规定（编号可能立即被复用），
 写出来的用例会时绿时红；④**成功路径的 `close`**（第 10 条的
 另一半）——它需要真正连上 80 端口，而端口硬编码在 `src/httpclient.c` 里（第 12 条），
@@ -389,7 +451,7 @@ Linux 专有的，比"读一遍源码，我记得关了"可靠——每次构建
 一个常量。⑤**`fd_set` 不重建**（第 8 条）**在 Linux 上根本没有行为观测面**——
 `select` 返回后只保留仍就绪的位，而这个描述符每轮都就绪，于是旧写法与正确写法
 行为一致。它的证据只有两条：代码形态，以及"重建时漏掉 `FD_SET`"那处变异让
-`test_idle` 5 项 FAIL（说明用例确实在读这个集合）。前三组之外的这几条只记在已知局限里，
+`test_idle` 5 项 FAIL（说明用例确实在读这个集合）。这几条只记在已知局限里，
 不假装测过。
 
 下面两条是 2026-11-24 入库时复现的，也是 `/tmp` 里的临时副本，仓库源码没改；
@@ -471,6 +533,105 @@ ASan 构建下同一条命令同样是 2，没有报告；`tests/test_wire.c` �
 
 ## 实现记录
 
+### 2026-12-12 关掉第 11 条：写出阶段循环到写完（第二阶段第 8 天，窗口收尾）
+
+一行改成二十几行。原来那句是：
+
+```c
+send(sockfd, buffer, (size_t)n, 0);
+```
+
+`send` 成功时返回**实际写出的字节数**（POSIX 对 `send` 的规定），它允许短写：
+返回值小于请求长度，剩下的字节没有进内核。丢掉返回值等于把后半截请求扔了。
+
+**为什么"回环上测不出来"不能当成"不会发生"。** 请求只有几十字节，而 `send` 的
+一次拷贝量受发送缓冲限制（默认 16 KiB 量级），所以原来那条路径确实几乎不会短写。
+但"几乎不会"是这台机器这个时刻的参数，不是契约：对端窗口被压小、请求被拼到接近
+4096 字节、或者内核缓冲被别的连接挤占，都会让它发生。判断一条缺陷该不该修，判据是
+"违反契约之后后果有多重、调用方能不能发现"，不是"我在本机见没见过"。
+
+**修法为什么要连等待一起做。** 描述符是 `O_NONBLOCK` 的（`http_set_nonblock`，
+12-10），缓冲满之后 `send` 不再阻塞，而是返回 -1 并置 `EAGAIN`。所以"循环到写完"
+必然包含"等可写"：只加 `while` 不加 `select`，遇到 `EAGAIN` 就只能报失败，短写
+从"丢字节"变成"整个请求失败"，仍然是错的。
+
+```c
+while (sent < len) {
+	ssize_t n = send(fd, p + sent, len - sent, 0);
+	if (n > 0) { sent += (size_t)n; continue; }
+	if (n < 0 && errno == EINTR) continue;
+	if (n == 0) return -1;
+	if (!(errno == EAGAIN || errno == EWOULDBLOCK)) return -1;
+
+	int wait_ms = bounded ? ms_left(&deadline) : -1;
+	if (bounded && wait_ms <= 0) { errno = ETIMEDOUT; return -1; }
+
+	fd_set wset; FD_ZERO(&wset); FD_SET(fd, &wset);
+	struct timeval tv; struct timeval *ptv = NULL;
+	if (wait_ms > 0) { tv.tv_sec = wait_ms / 1000; tv.tv_usec = (wait_ms % 1000) * 1000; ptv = &tv; }
+
+	int rc = select(fd + 1, NULL, &wset, NULL, ptv);
+	if (rc < 0) { if (errno == EINTR) continue; return -1; }
+	if (rc == 0) { errno = ETIMEDOUT; return -1; }
+}
+```
+
+三处决定值得单独说：
+
+- **预算按绝对截止时刻算，不按每轮重置。** 用 `timespec_get(&ts, TIME_UTC)`
+  （C11 7.27.2.5）取起始时间，加 `timeout_ms` 得到截止时刻，每轮用"剩余量"设
+  `timeval`。用 `CLOCK_MONOTONIC` 更合适，但它要 `-D_POSIX_C_SOURCE`，而库这一侧
+  从 11-24 起就是零宏（第 4 节）；`TIME_UTC` 的代价是 NTP 跳变会让差值失真，而这里
+  的预算只有几秒、只用来给"对端一直不收"设上界，跳变影响的是"多等或少等一会儿"。
+- **`EINTR` 不重置预算**，所以一个 60 ms 的重复定时器不能把 600 ms 变成无限长。
+  这与收应答那边"EINTR 不消耗空闲预算"是同一个判断，只是那边的预算是每轮的。
+- **预算耗尽报 `ETIMEDOUT`，不报 `EAGAIN`。** `send` 本身没有超时概念；出口上的
+  `EAGAIN` 不可能表示"暂时没空间，你再调一次"（那时函数还没返回），所以两个含义
+  用两个码分开。
+
+**用例：`tests/test_send.c` 20 项**（设计见第 5 节）。靶子必须先造出来：两端缓冲
+压到 4 KiB、写 64 KiB，"一次写不完"才是必然的。第一组就断言这件事（`0 < n < 64 KiB`），
+它是后面所有断言的前提——没有它，机器参数一变，整组会在"其实一次就写完了"的情况下
+全绿。
+
+**验证。**
+
+- 默认 / 加严（十二个 `-W`）各 0 警告；`make test` **107 项**（7 + 22 + 8 + 10 +
+  17 + 8 + 15 + 20）0 失败；`make check` 5 项；`make sanitize` 107 + 5 项无
+  ASan/UBSan 报告；`nm -g --defined-only` 从六个 `T` 变成**七个**（新增
+  `http_send_all`），`nm -u` 里仍没有 `printf`。
+- 变异四处：①短写不续写（`sent += len`，等于旧的单次 `send` 语义）→ **9 项 FAIL**；
+  ②`select` 的 EINTR 当失败 → 2 项 FAIL；③预算每轮重新起算 → **退出码 142，
+  不表现为 FAIL**；④`timeout_ms = 0` 当成立刻超时 → 2 项 FAIL。
+- 整仓 `SKIP=mysql-client`：基线（同一天从 `git archive HEAD` 导出的改动前那棵树）
+  **1561 → 1581** 项（+20 正好是本模块新增的），构建 0 警告，check 123 项、
+  sanitize、bench 全过。
+
+**这一天暴露的两件事，都不是被测代码的问题。**
+
+- **变异脚本自己会骗人，第二次踩。** 第一版把 m1 的 `sed` 模式写成单行，而源码早就
+  是多行；m2 的 `awk` 要找两处 `if (errno == EINTR) continue;`（实际只有一处，另一处
+  带 `n < 0 &&` 前缀），`awk` 提前退出，文件根本没被改动。于是两份"变异"跑的都是
+  未改动的二进制，日志 20 项全过——**看起来是"用例抓不住变异"，其实是"变异没发生"**。
+  现在脚本里加了一道 `cmp`：变异之后必须与原文不同，否则直接退出。12-04 记过同一个
+  坑（`set -e` 让后面几条变异根本没建目录），这次是模式匹配失败，判据相同：
+  **变异检验的第一步是证明变异真的发生了。**
+- **`alarm` 会被 `setitimer` 顶掉。** `main` 里挂的 `alarm(20)` 是"坏实现不许挂住
+  `make test`"的兜底，而信号那一组用 `setitimer(ITIMER_REAL)` 装了一个 60 ms 的重复
+  定时器——它替换掉了前者。变异 ③（预算被重置、循环永不返回）于是让整个 `make test`
+  挂住，第一次跑变异脚本时卡了 8 分钟才发现。兜底只能放进处理函数里：数到第 41 次
+  `_exit(142)`（`_exit` 是 POSIX 列出的异步信号安全函数之一）。这才是变异 ③
+  "退出码 142 而不是 FAIL"那句话成立的实际原因。
+- **顺带修掉一条既有用例的零余量断言。** 复验时这台机器上另有一份整仓 `sanitize`
+  在并发跑，`test_select` 的"耗时越过静默期（>= 0.6 秒）"失败了一次。原因不是被测
+  代码：那一组的起点（`clock_gettime`）取在 `msleep(100)` 之后，期望耗时正好是
+  "静默期 0.7 秒减去 100 ms"= 0.6 秒，与阈值相等，负载让那次等待多睡 50 ms 就跌破。
+  改法是"起点挪到等待之前 + 静默期 0.7 → 0.9 秒"，两项一起给出 300 ms 余量，方向
+  也是对的：负载只会让耗时变大。第二次证据更硬：**改动前的基线树**（`git archive
+  HEAD` 导出）在同一次并发负载下以同一项失败，`make test` 停在 1075 项、退出码 2——
+  这条断言本来就没有余量，不是今天引入的。**断言用"约等于"的地方必须有余量，而这个
+  余量要用最坏情况（机器被别的构建占满）来定，不是用空载时的实测值加点数。**
+
 ### 2026-12-11 关掉第 16 条：`select` 的 -1 有自己的出口（第二阶段第 7 天）
 
 **先说更正。** 12-06 记这条时写的是"`selection == -1` 时同样 `break`"。这是错的：
@@ -518,6 +679,11 @@ if (!FD_ISSET(fd, &fdread)) break;      /* 集合里没有它，本轮无数据 
 断言"，而是三种不同的观测面：被打断后还能不能收全（长度/内容/耗时）、打断之前收到
 的前缀还在不在（`abcdef`）、真出错返回什么（-1 + 出参清空 + errno）。第三组在新旧
 实现上都通过，这一点写在文件头里——它钉契约，不冒充回归。
+
+**12-12 补记**：第二组的时长断言当时没有余量——起点取在 `msleep(100)` 之后，期望
+耗时正好等于阈值 0.6 秒，机器被别的构建占满时失败过一次。起点已挪到那次等待之前、
+静默期由 0.7 秒加长到 0.9 秒，最坏情况的算法见 12-12 那条。上面这段记的是当天的
+设计，不改写。
 
 **验证。**
 
@@ -844,9 +1010,11 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
 
 编号**不重排**：源码注释、头文件与提交信息里都写着"第 N 条"，改编号会让它们指向
 错条目。修掉的条目留在原位、划掉标题、写明修法日期与验法，指向第 7 节。
-现在 16 条里第 1、2、3、4、5、6、7、8、10、16 条已关闭（12-06 关 3、4，12-07 关 2，
-12-08 关 1、10，12-09 关 5，12-10 关 6、7、8，12-11 关 16），**第一条组已经清空**；
-第二组只剩第 9、11 条；第三组（资源与覆盖面，第 12 ~ 15 条）整体仍然开着。
+现在 17 条里第 1、2、3、4、5、6、7、8、10、11、16 条已关闭（12-06 关 3、4，12-07
+关 2，12-08 关 1、10，12-09 关 5，12-10 关 6、7、8，12-11 关 16，12-12 关 11），
+**第一条组已经清空**；第二组只剩第 9 条，另有 12-12 新记的第 17 条（`SIGPIPE`
+没有屏蔽，触发了会杀死进程，属于"会崩"那一组的同一类）；第三组（资源与覆盖面，
+第 12 ~ 15 条）整体仍然开着。
 
 **会崩 / 会写坏内存**
 
@@ -945,9 +1113,20 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
     之后都要与调用前相同）+ 一次回环 200 次真实请求（3 → 3；改动前 3 → 203）+
     ASan + `detect_leaks=1` 下同一脚本无报告。成功路径那一半在 `make test` 里
     钉不住，原因是端口硬编码（第 12 条），见第 5 节。
-11. **`send` 的返回值不检查。** `send` 允许短写（POSIX：返回实际写出的字节数，
-    可能小于请求值），剩余字节被丢弃，服务器收到半个请求。回环上 4 KiB 以内几乎
-    不会发生，但对端窗口小、或请求被 `sprintf` 拼到接近 4096 字节时会。
+11. ~~**`send` 的返回值不检查。**~~ **已修 2026-12-12**：写入阶段改成
+    `http_send_all(fd, buf, len, timeout_ms)`——短写就续写，缓冲满（`EAGAIN`）就用
+    `select` 等可写，整次调用一个 5 秒预算，耗尽时返回 -1 并置 `ETIMEDOUT`
+    （第 7 节）。`http_send_request` 改判它的返回值，失败时存 `errno`、关描述符、
+    返回 NULL。
+    修之前的形态：`send` 允许短写（POSIX：成功时返回**实际写出的字节数**，可能
+    小于请求值），剩余字节被丢弃，服务器收到半个请求；对端窗口小、或请求被拼到
+    接近 4096 字节时会发生。`send` 只保证"写进内核缓冲"，不保证"对端收到"，
+    更不保证"一次写完"。
+    验法：`test_send` 20 项——两端缓冲压到 4 KiB 写 64 KiB（`n < 64 KiB` 的
+    自检项 + 字节数 + FNV-1a 校验和）、预算为 0 时读端晚 300 ms 仍写完、对端不读
+    时按 300 ms 预算报 `ETIMEDOUT`、60 ms 重复信号下预算不被延长。变异四处：
+    短写不续写 → 9 项 FAIL，EINTR 当失败 → 2 项 FAIL，预算每轮重算 → 退出码 142
+    （不表现为 FAIL），`timeout_ms = 0` 当成立刻超时 → 2 项 FAIL。
 12. **只支持 HTTP，端口硬编码 80，不解析 URL。** `resource` 要调用方自己给
     （含前导 `/`）。输入 `https://...` 会静默连到 80 端口；TLS 是另一个层次的事，
     不在本模块范围内。
@@ -977,9 +1156,30 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
     验法：`test_select` 15 项（EINTR 后收全 / 前缀不丢 / EBADF 返回 -1）+ 旧实现
     跑同一份用例 6 项 FAIL + 变异三处（6 / 6 / 退出码 142）。
 
+**2026-12-12 新记的一条（会崩，未修）**
+
+17. **`SIGPIPE` 没有屏蔽。** 对端已经关闭时 `send` 会返回 -1 并置 `EPIPE`，
+    **并且先投递一个 `SIGPIPE`**（POSIX 对 `send` 的规定："the socket is shut down
+    for writing ... a SIGPIPE signal shall also be sent to the thread"）。该信号的
+    默认动作是终止进程（`signal(7)` 的默认处置表：Term），于是本模块在
+    "对端先关、我再写"这条路上不是返回错误，而是**进程被信号杀死**，退出状态是
+    `WIFSIGNALED`，退出码 141。这不是 12-12 引入的，12-12 只是把它量清楚了：
+    写出阶段现在真的会调 `send` 并看返回值，`EPIPE` 那个分支只有在屏蔽了信号之后
+    才走得到。
+    依据：POSIX `send()` 的 ERRORS 一节；`SIGPIPE` 的默认处置是 Term
+    （`signal(7)` / POSIX `signal.h`）。修法三条任选：进程级 `signal(SIGPIPE,
+    SIG_IGN)`、`send` 加 `MSG_NOSIGNAL`（Linux 专有，但本模块本来就在用
+    `epoll` 之外的 Linux 语义）、或 `sigaction` 屏蔽后恢复。取哪一条取决于"库该不该
+    改进程级信号处置"——库擅自忽略 `SIGPIPE` 会影响整个进程，`MSG_NOSIGNAL` 只影响
+    这一次调用，本模块应取后者。
+    现在没有用例能钉它：要复现必须先让对端关闭（或 RST）再写，而 `test_wire` 的 RST
+    用例走的是收方向。把它排在下一轮，与"第 9 条 connect 超时"一起做（两者都在
+    "对端不配合"这条路上）。
+
 ## 待办
 
-第二阶段（2026-12-05 ~ 2026-12-12）按这个顺序推进，一天一条：
+第二阶段（2026-12-05 ~ 2026-12-12）的窗口到此结束。下面这些没做完的事留给以后的
+轮次；`tcp-server` 的窗口 2026-12-13 起，本模块不再占用每日的改动额。
 
 - [x] 拆成 `include/httpclient.h` + `libhttpclient.a` + 薄驱动（第一件，2026-12-05）
 - [x] 把"拼请求"与"收应答"各暴露成一个函数，补固定输入的用例（2026-12-06；
@@ -996,10 +1196,13 @@ exit 134（负移位触发 fortify 的 `__chk_fail`，UBSan 同时报
 - [x] 修第 16 条（2026-12-11）：`select` 返回 -1 拆成三路，EINTR 重来一轮（不消耗
       空闲预算）、其他 errno 释放前缀返回 -1；`test_select` 15 项。顺带更正 12-06
       记错的机制（`!(-1)` 是 0，旧实现出错不会 break 而是掉进 `recv`）
+- [x] 修第 11 条（2026-12-12）：`http_send_all`——短写续写、`select` 等可写、整次
+      调用一个 5 秒预算、耗尽时报 `ETIMEDOUT`；`test_send` 20 项（窗口最后一天）
+- [ ] 第 17 条：`send` 加 `MSG_NOSIGNAL`（或按进程处置 `SIGPIPE`），并补一份
+      "对端先关再写"的用例——它与第 9 条同在"对端不配合"这条路上，一起做
 - [ ] 收应答改成 `(buf, len, cap)` + 2 倍增长，并用固定长度应答量拷贝字节数，
       同时补上 `bench`——顺带把这个 5 秒的空闲超时做成参数
 - [ ] 加超时：`connect` 用非阻塞 + `poll`，或 `SO_SNDTIMEO` / `SO_RCVTIMEO`（第 9 条）
-- [ ] 检查 `send` 的返回值，短写时循环写完（第 11 条）
 - [ ] 端口改成参数、加 URL 解析（scheme / host / port / path）
 - [ ] 解析状态行与头部，认 `Content-Length` 与 chunked
 - [ ] 主机名解析换 `getaddrinfo`（可重入、支持 IPv6、多地址回退）
