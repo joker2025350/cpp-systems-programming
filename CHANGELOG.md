@@ -12,6 +12,65 @@
 
 ---
 
+## 2026-12-13
+
+### tcp-server（第二阶段第 9 天，窗口第 1 天：拆库）
+
+- 拆库：`src/tcp_server.c`（单文件程序）拆成 `include/tcpserver.h`
+  （3 个常量 + 8 个函数）、`src/tcpserver.c`（121 行）与 `src/main.c`
+  （152 行，其中 60 行是那段不参与构建的 pthread 代码）。八个函数是
+  `tcp_server_{socket, bind_any, listen, epoll_create, epoll_add, accept, read,
+  close}`，签名照搬各自对应的系统调用，**返回值就是系统调用的返回值、
+  `errno` 不读不改**。函数体逐行沿用 2026-11-25 入库的那份，缺陷 0 条修复。
+- 为什么形状是"包装"而不是"契约"：第 3、4、10、11 条的修法（`accept` 区分
+  `EMFILE` 与失败、`epoll_ctl` 全部检查、`socket` 失败拦下、错误码收敛）会
+  改变返回值语义，而拆库这天的验收条件是"行为逐字节不变"。把两件事分开，
+  修法留给窗口第 3、4 天。
+- `printf` 留在驱动：库不写 stdout（与 dns-client 2026-11-29 同一条规矩），
+  `nm -u bin/libtcpserver.a` 因此没有 `printf`。**这不是修第 7 条**——
+  `%s` 仍依赖 NUL、`tcp_server_read` 仍不补 NUL，未定义行为只是换了个文件，
+  README 第 8 节第 7 条改为标注"位置：`src/main.c`"。
+- `tcp_server_bind_any(int fd, int port)` 的 `port` 刻意用 `int`：`htons` 的形参是
+  `uint16_t`，70000 在库里被截成 4464（第 14 条）。改成 `uint16_t` 只是把截断
+  挪到调用方，缺陷仍在而看起来像修过了。
+- 新增 `tests/test_api.c` 23 项：3 个常量、8 个函数的签名契约（编译期）、
+  socket 类型、端口 0 由内核分配、重复绑定 `EADDRINUSE`、`bind(-1)` 得 `EBADF`
+  （第 10 条的机械证据）、`listen` 在普通文件上 `ENOTSOCK`、重复
+  `epoll_ctl(ADD)` 得 `EEXIST`。新增 `tests/test_loop.c` 40 项：回环上自建
+  一对连接（监听 fd 走库，客户端直接 `socket` + `connect`，不需要 fork），
+  验注册掩码含 `EPOLLIN`、`data.fd` 就是 `accept` 的返回值、写 4096 字节时
+  一次 `read` 只给 1024 而缓冲区还剩 3072、沉默 100 ms 内不再来事件、
+  `FIN` → 0、非阻塞无数据 → `EAGAIN`、`close` 之后 `DEL` 得 `EBADF` 且 fd
+  已不在集合里、监听 fd 关掉后 `accept` 得 `EBADF`。
+- `make test` 由 5 项（`smoke.sh`）改为 **63 项**（23 + 40），`smoke.sh` 归
+  `make check`（5 项，仍是命令行的退出码与输出）。Makefile 补
+  `lib` / `cli` / `check` / `bench`；`tests/test_loop.c` 单独加
+  `-D_POSIX_C_SOURCE=200809L`（它有一次 100 ms 沉默期，用 `nanosleep` 实现，
+  实测不给这个宏时编译期 1 条 error；库本身仍然零宏）。
+- 一条被实测推翻的假设：**`epoll_wait` 的返回里没有 `EPOLLET`。** 第一版用例去
+  `events.events` 里找 `EPOLLET` 位，结果 2 项 FAIL。内核返回的掩码来自该 fd 的
+  `poll` 回调（`EPOLLIN` / `EPOLLOUT` / `EPOLLERR` / `EPOLLHUP`），`EPOLLET` 是
+  注册在 interest list 里的模式位，不随事件返回。也就是"注册成 ET 了没有"
+  在 `epoll_wait` 这一侧**没有观测面**，只有"同一个就绪状态被报了几次"有。
+  判据改成对照实验：两只监听 fd 都挂着待 `accept` 的连接，水平触发的那只
+  连续三次 `epoll_wait` 都报，边缘触发的那只报一次就沉默，而沉默之后紧接着的
+  `read` 还能把剩下 3072 字节读回来。
+- 等价性（拆分前后逐字节对照）：从 `git show HEAD:src/tcp-server/src/tcp_server.c`
+  导出旧实现，与新的 `bin/tcp-server` 各接一个"写 16384 个 `X`、沉默 300 ms、
+  `close`"的客户端，stdout 重定向后 `cmp`。两边都是 **2 行、每行 1044 字符、
+  合计 2090 字节，逐字节相同**——14336 字节仍然永久滞留，第 1 条一条没动。
+- 验证：默认构建 0 警告；加严构建（十二个 `-W`，含 `-Wpedantic`、`-Wcast-qual`）
+  0 警告；`make test` 63 项、`make check` 5 项、`make sanitize` 全过且 0 条
+  ASan/UBSan 报告；`nm -g --defined-only libtcpserver.a` 恰好八个 `T`；驱动链接行
+  只有 `main.o libtcpserver.a`；整仓 `SKIP=mysql-client` 构建 0 警告，
+  test **338 → 396 项**（+58，正好是 tcp-server 的 5 → 63 项）、
+  check **72 → 77 项**（+5，本模块此前没有 `check` 目标）、sanitize 0 报告、
+  bench 正常退出。两个数字都是同一次脚本里 `git archive HEAD` 树与工作区各跑一遍
+  得到的成对值；与 12-12 记的 1581 不是同一口径（那次统计的来源没查清），
+  不沿用。
+
+---
+
 ## 2026-12-12
 
 ### http-client（第二阶段第 8 天，窗口收尾：第 11 条——写出阶段循环到写完）
