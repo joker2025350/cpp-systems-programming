@@ -1,42 +1,47 @@
 /*
- * test_loop.c —— 回环上的一对真实连接（2026-12-13 建立）
+ * test_loop.c —— 回环上的一对真实连接（2026-12-13 建立，2026-12-14 扩充）
  *
  * 拆库之后，"accept 之后发生了什么"第一次有观测面：监听 fd 由库建，客户端
  * 在同一个进程里直接 socket + connect，于是两端都在本地，connect 在 backlog
  * 里排着、accept 把它取走，顺序完全确定，不需要 fork，也不出网卡。
  *
- * 这里钉的是入库态的行为，不是期望的行为。凡属于已知缺陷的，都写明条号，
- * 修掉那条时这些断言要改写而不是照抄：
+ * 2026-12-14 修掉第 1、2、6、7、17 条之后，本文件有三处改写：
+ *   - "一次 read 只给 1024"那组仍然成立，但它钉的不再是缺陷，而是
+ *     tcp_server_read 的接口语义（单次 recv）。同一批字节另起一对连接用
+ *     tcp_server_drain 读一遍，两条并排放在一起才说明"库这一层两个入口，
+ *     一条读一次、一条读到底"；
+ *   - 那组"用例自己 fcntl 切 O_NONBLOCK"没了：tcp_server_accept 现在会切，
+ *     断言改成"accept 返回的 fd 已经带 O_NONBLOCK"，证据从"用例动手"变成
+ *     "库动手了"；
+ *   - 新增 65536 字节的验收：一次状态变化对应的字节全部读出，段数不设上限。
  *
- *   1. 单次读的上限（第 1 条）：写 4096 字节，一次 read 只给 1024，
- *      剩下的 3072 留在内核缓冲区；
- *   2. ET 的语义（第 1 条的机理）：同一份"就绪状态"只报一次。证明方法不是
- *      读注册掩码（见下），而是两个监听 fd 的对照——都挂着待 accept 的连接，
- *      水平触发的那只每次都报，边缘触发的那只报一次就沉默。而"沉默"不等于
- *      "没数据"：紧接着的 read 还能把剩下 3072 字节读回来；
- *   3. -1 一律当断开（第 6 条）：这一条的反面（EAGAIN 不是错误）要靠
- *      非阻塞 fd 才看得见，所以本文件把 sfd 手动切成 O_NONBLOCK 再读一次，
- *      断言库把 EAGAIN 原样交给调用方，没有替它决定"这是断开"；
- *   4. close 在 DEL 之前（第 5 条）：tcp_server_close 的返回值是 DEL 的结果，
- *      而 DEL 必然以 EBADF 失败；同时 fd 已不在 epoll 集合里（close 自己会移除）；
- *   5. accept 的失败原样下传（第 3 条）：监听 fd 关掉之后 accept 返回 -1 + EBADF，
- *      库不吞掉它，也不把它换成一个更有意义的状态。
+ * 仍然钉"当前行为、修掉对应缺陷时要改写"的项（都标了条号）：
+ *   - ET 的报数语义（LT 每次报、ET 报一次）：这是内核的行为，不是缺陷，
+ *     留着是因为它是第 1 条机理的证据；
+ *   - close 在 DEL 之前（第 5 条）：tcp_server_close 的返回值是 DEL 的结果，
+ *     而 DEL 必然以 EBADF 失败；
+ *   - accept 的失败原样下传（第 3 条）：监听 fd 关掉之后 accept 返回 -1 + EBADF，
+ *     库不吞掉它，也不把它换成一个更有意义的状态。
  *
  * 一条被实测推翻的假设，记在这里免得再犯：**epoll_wait 的返回里没有 EPOLLET。**
  * 第一版用例去 epoll_wait 返回的 events.events 里找 EPOLLET 位，实测 FAIL——
  * 内核在返回时就绪位来自该 fd 的 poll 回调（EPOLLIN / EPOLLOUT / EPOLLERR /
  * EPOLLHUP 等），EPOLLET 是注册在 interest list 里的模式位，不随事件返回。
  * 也就是说"注册成 ET 了没有"这件事在 epoll_wait 这一侧**没有观测面**，
- * 只有行为（报几次）有。这条与 2026-12-12 记的"变异检验第一步是证明变异
- * 真的发生了"是同一类错误：断言写的是我以为的机制，不是可观测的事实。
+ * 只有行为（报几次）有。
  *
- * 不检查：真实驱动的端到端（起进程、发 16384 字节、数输出行数）。那要
+ * 不检查：真实驱动的端到端（起进程、发 65536 字节、数输出行数）。那要
  * 拿 stdbuf 抓 stdout 并按行数断言，属于 check 的范畴；当前 check 只跑
  * 与网络无关的命令行行为，理由见 tests/smoke.sh 文件头。
  *
  * 用法：./bin/test_loop
  * 输出：ok / FAIL 逐项，末行"检查项 N，失败 M"；退出码 0 表示全过。
- * 时长：约 0.1 秒（一次 100 毫秒的沉默期）。
+ * 时长：约 0.3 秒（两次 100 毫秒的沉默期）。
+ *
+ * 墙钟上限 20 秒：写 65536 字节这一步在"接收方完全不读"的坏实现下会阻塞在
+ * write 里（客户端 fd 是阻塞的），进程会挂住而不是失败。SIGALRM 的处置写成
+ * 打印一行再 _exit(142)——_exit 与 write 都是 POSIX 的异步信号安全函数，
+ * printf 不是，处理函数里不能用它。
  */
 
 #include "tcpserver.h"
@@ -45,6 +50,7 @@
 #include <string.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <unistd.h>
 #include <time.h>
 
@@ -60,6 +66,16 @@ struct pair {
 	int cfd;		/* 客户端这一侧的连接，用例自己建 */
 };
 
+/* sink 的计数器。tcp_server_drain 的交付方式是回调，所以"交付了几次、
+ * 每次多长"只能用调用方的 ctx 自己记——这就是"看不到就测不到"的另一面：
+ * 回调参数是观测面，ctx 是记录的位置。 */
+struct sink_stat {
+	size_t calls;
+	size_t bytes;
+	size_t min_len;
+	size_t max_len;
+};
+
 static int total;
 static int bad;
 
@@ -72,6 +88,25 @@ static void check(const char *what, int ok) {
 		(void)printf("FAIL  %s\n", what);
 		bad++;
 	}
+}
+
+static void stat_reset(struct sink_stat *st) {
+
+	st->calls = 0;
+	st->bytes = 0;
+	st->min_len = (size_t)-1;
+	st->max_len = 0;
+}
+
+static void count_chunk(void *ctx, const char *buf, size_t len) {
+
+	struct sink_stat *st = ctx;
+
+	(void)buf;
+	st->calls++;
+	st->bytes += len;
+	if (len < st->min_len) st->min_len = len;
+	if (len > st->max_len) st->max_len = len;
 }
 
 static int local_port(int fd) {
@@ -169,7 +204,7 @@ static int pair_open(struct pair *p) {
 	p->cfd = connect_loopback(port);
 	if (p->cfd < 0) return -5;
 
-	/* accept + 按 EPOLLIN | EPOLLET 注册都在这一次调用里。 */
+	/* accept + 切非阻塞 + 按 EPOLLIN | EPOLLET 注册都在这一次调用里。 */
 	p->sfd = tcp_server_accept(p->lfd, p->epfd);
 	if (p->sfd < 0) return -6;
 
@@ -195,19 +230,34 @@ static void sleep_ms(long ms) {
 	}
 }
 
+static void on_alarm(int sig) {
+
+	static const char msg[] = "FAIL  墙钟上限 20 秒到期（某一步挂住了）\n";
+
+	(void)sig;
+	(void)!write(STDOUT_FILENO, msg, sizeof(msg) - 1);
+	_exit(142);
+}
+
 int main(void) {
 
 	struct pair p;
+	struct sink_stat st;
 	struct epoll_event ev;
 	char buf[4096];
+	size_t got = 0;
 	int n;
 	int rc;
 	int i;
+	int k;
 	int events = 0;
 	uint32_t mask = 0;
 	int maskfd = -1;
 
-	/* --- 一对连接与单次读的上限（第 1 条） --- */
+	(void)signal(SIGALRM, on_alarm);
+	(void)alarm(20);
+
+	/* --- tcp_server_read 的单次语义：一次 recv，不读到空 --- */
 
 	rc = pair_open(&p);
 	check("回环上建立一对连接", rc == 0);
@@ -240,22 +290,131 @@ int main(void) {
 	check("事件掩码含 EPOLLIN", (mask & EPOLLIN) != 0);
 	check("data.fd 就是 accept 返回的 fd", maskfd == p.sfd);
 
-	/* 第 1 条：一次 read 只拿 1024，哪怕缓冲区里有 4096。 */
+	/* tcp_server_read 是一次 recv：4096 字节在缓冲区里，它也只给 1024。 */
 	n = tcp_server_read(p.sfd, buf, TCP_SERVER_BUFFER_SIZE);
-	check("第 1 条：一次 read 返回 1024", n == 1024);
-	check("第 1 条：读到的内容就是写进去的字节",
+	check("tcp_server_read 一次只给 1024", n == 1024);
+	check("读到的内容就是写进去的字节",
 	      n == 1024 && buf[0] == 'X' && buf[1023] == 'X');
 
 	/* 100 毫秒的沉默期：让任何还在路上的分段到达并触发它自己那一次。
-	 * 之后还没有新事件，才说明"剩下的数据不会自己叫醒我"是确定的。 */
+	 * 之后还没有新事件，才说明"剩下的数据不会自己叫醒我"是确定的——
+	 * ET 下这就是"必须自己读到空"的理由，也是第 1 条的机理。 */
 	sleep_ms(100);
 
-	check("第 1 条：沉默期内 epoll_wait 返回 0", epoll_wait(p.epfd, &ev, 1, 0) == 0);
+	check("沉默期内 epoll_wait 返回 0", epoll_wait(p.epfd, &ev, 1, 0) == 0);
 
-	/* 数据确实还在：接着读就能拿到剩下的 3072 字节。两条合起来才是
-	 * "数据没丢在内核里，但没有事件通知我去取"这个完整事实。 */
+	/* 数据确实还在：接着读就能拿到剩下的 3072 字节。 */
 	n = tcp_server_read(p.sfd, buf, sizeof(buf));
-	check("第 1 条：缓冲区里仍剩 3072 字节", n == 3072);
+	check("缓冲区里仍剩 3072 字节", n == 3072);
+
+	/* 第三次读已经没有数据了。这一项同时也是"accept 出来的 fd 是非阻塞的"
+	 * 行为证据：阻塞 fd 上这里会挂住，而不是返回 -1。 */
+	errno = 0;
+	n = tcp_server_read(p.sfd, buf, TCP_SERVER_BUFFER_SIZE);
+	check("再读一次返回 -1", n == -1);
+	check("其 errno 是 EAGAIN（fd 已是非阻塞）",
+	      n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
+
+	pair_drop(&p);
+
+	/* --- tcp_server_drain：同一批字节一次读完（第 1、6、17 条） ---
+	 *
+	 * 与上面那组是同一件事的两半：同样的 4096 字节，read 只给 1024，
+	 * drain 一次给 4096 并停在 EAGAIN 上。 */
+
+	rc = pair_open(&p);
+	check("第二对连接建立", rc == 0);
+	if (rc != 0) {
+		(void)printf("      建连失败在第 %d 步，errno = %d（%s）\n", -rc, errno,
+		             strerror(errno));
+		(void)printf("\n检查项 %d，失败 %d\n", total, bad);
+		return 1;
+	}
+
+	memset(buf, 'Y', sizeof(buf));
+	check("客户端写 4096 字节成功（第二对）", write_all(p.cfd, buf, 4096) == 0);
+
+	stat_reset(&st);
+	errno = 0;
+	rc = tcp_server_drain(p.sfd, buf, TCP_SERVER_BUFFER_SIZE,
+	                      count_chunk, &st, &got);
+	check("drain 返回 TCP_SERVER_AGAIN（读空而不是断开）", rc == TCP_SERVER_AGAIN);
+	check("drain 一共交付 4096 字节", got == 4096);
+	check("sink 记录的字节数也是 4096", st.bytes == 4096);
+	check("交付分成了不止一段（cap 是 1024）", st.calls >= 2);
+	check("每段都不超过 cap", st.max_len <= TCP_SERVER_BUFFER_SIZE);
+	(void)printf("      （实测 %zu 段，最短 %zu、最长 %zu）\n",
+	             st.calls, st.calls == 0 ? 0 : st.min_len, st.max_len);
+
+	/* 已经读空，再调一次：还是 AGAIN，一个字节都不交付。这一条钉的是
+	 * "drain 不把空读当错误、也不报告假数据"。 */
+	stat_reset(&st);
+	got = 12345;		/* 故意写个假值，验证出参每次都会被重写 */
+	rc = tcp_server_drain(p.sfd, buf, TCP_SERVER_BUFFER_SIZE, count_chunk, &st, &got);
+	check("再 drain 一次仍然返回 TCP_SERVER_AGAIN", rc == TCP_SERVER_AGAIN);
+	check("这一次交付 0 字节", got == 0 && st.calls == 0);
+
+	/* cap 为 0 必须被挡住：recv 给 0 会立刻返回 0，被误读成 FIN。 */
+	errno = 0;
+	rc = tcp_server_drain(p.sfd, buf, 0, count_chunk, &st, &got);
+	check("cap = 0 时 drain 返回 -1", rc == -1);
+	check("其 errno 是 EINVAL", errno == EINVAL);
+
+	/* sink 传 NULL 时仍然累计字节数：这条让"只关心长度"的调用方不必写空回调。 */
+	memset(buf, 'Z', sizeof(buf));
+	check("客户端写 512 字节成功", write_all(p.cfd, buf, 512) == 0);
+	got = 0;
+	rc = tcp_server_drain(p.sfd, buf, TCP_SERVER_BUFFER_SIZE, NULL, NULL, &got);
+	check("sink 为 NULL 时仍然返回 TCP_SERVER_AGAIN", rc == TCP_SERVER_AGAIN);
+	check("sink 为 NULL 时 total 仍然是 512", got == 512);
+
+	pair_drop(&p);
+
+	/* --- 65536 字节：一次状态变化对应的字节全部读出（第 1 条的验收） ---
+	 *
+	 * 入库态实测是"2 行 × 1024 字节，剩 63488 永久滞留"。这里写同样多，
+	 * 一次 drain 读完，并断言沉默期内不再有事件——两半合起来才说明
+	 * "数据没有留在内核里、也没有新的状态变化可等"。 */
+
+	rc = pair_open(&p);
+	check("第三对连接建立", rc == 0);
+	if (rc != 0) {
+		(void)printf("      建连失败在第 %d 步，errno = %d（%s）\n", -rc, errno,
+		             strerror(errno));
+		(void)printf("\n检查项 %d，失败 %d\n", total, bad);
+		return 1;
+	}
+
+	memset(buf, 'W', sizeof(buf));
+	rc = 0;
+	for (k = 0; k < 16; k++) {
+		if (write_all(p.cfd, buf, sizeof(buf)) != 0) {
+			rc = -1;
+			break;
+		}
+	}
+	check("客户端写 65536 字节成功（16 × 4096）", rc == 0);
+
+	for (i = 0; i < 16; i++) {
+		if (epoll_wait(p.epfd, &ev, 1, 0) <= 0) break;
+	}
+
+	stat_reset(&st);
+	got = 0;
+	errno = 0;
+	rc = tcp_server_drain(p.sfd, buf, TCP_SERVER_BUFFER_SIZE,
+	                      count_chunk, &st, &got);
+	check("65536 字节：drain 返回 TCP_SERVER_AGAIN", rc == TCP_SERVER_AGAIN);
+	check("65536 字节：一次 drain 全部读出", got == 65536);
+	check("65536 字节：sink 记录的字节数一致", st.bytes == 65536);
+	check("65536 字节：每段都不超过 cap", st.max_len <= TCP_SERVER_BUFFER_SIZE);
+	check("65536 字节：段数在 1..64 之间", st.calls >= 1 && st.calls <= 64);
+	(void)printf("      （实测 %zu 段，最短 %zu、最长 %zu）\n",
+	             st.calls, st.calls == 0 ? 0 : st.min_len, st.max_len);
+
+	sleep_ms(100);
+	check("65536 字节：沉默期内 epoll_wait 返回 0（已无残留）",
+	      epoll_wait(p.epfd, &ev, 1, 0) == 0);
 
 	pair_drop(&p);
 
@@ -297,7 +456,7 @@ int main(void) {
 
 			check("ET：第一次报告就绪", epoll_wait(e_epfd, &ev, 1, 0) == 1);
 			/* 状态没有再次变化：连接还在，但没有新的就绪跃变，所以不报。
-			 * 这正是"一次事件只读一次就丢数据"的成因（第 1 条）。 */
+			 * 这正是"一次事件必须读到空"的成因（第 1 条）。 */
 			check("ET：第二次不报告（状态没有再次变化）",
 			      epoll_wait(e_epfd, &ev, 1, 0) == 0);
 		}
@@ -310,10 +469,10 @@ int main(void) {
 		if (e_epfd >= 0) (void)close(e_epfd);
 	}
 
-	/* --- FIN：read 返回 0 --- */
+	/* --- FIN：read 返回 0，drain 返回 TCP_SERVER_EOF --- */
 
 	rc = pair_open(&p);
-	check("第二对连接建立", rc == 0);
+	check("第四对连接建立", rc == 0);
 	if (rc != 0) {
 		(void)printf("      建连失败在第 %d 步，errno = %d（%s）\n", -rc, errno,
 		             strerror(errno));
@@ -327,10 +486,8 @@ int main(void) {
 
 	pair_drop(&p);
 
-	/* --- 非阻塞 fd 上无数据：EAGAIN 原样返回 --- */
-
 	rc = pair_open(&p);
-	check("第三对连接建立", rc == 0);
+	check("第五对连接建立", rc == 0);
 	if (rc != 0) {
 		(void)printf("      建连失败在第 %d 步，errno = %d（%s）\n", -rc, errno,
 		             strerror(errno));
@@ -338,12 +495,34 @@ int main(void) {
 		return 1;
 	}
 
-	/* 库不替调用方切非阻塞（第 2 条），用例自己切：这一步是"EAGAIN 会原样
-	 * 交出来"这条断言的前提，不是模块的行为。 */
-	rc = fcntl(p.sfd, F_GETFL);
-	check("F_GETFL 成功", rc >= 0);
-	check("F_SETFL 加上 O_NONBLOCK 成功",
-	      fcntl(p.sfd, F_SETFL, rc | O_NONBLOCK) == 0);
+	check("客户端再 shutdown(SHUT_WR) 成功", shutdown(p.cfd, SHUT_WR) == 0);
+	stat_reset(&st);
+	got = 0;
+	rc = tcp_server_drain(p.sfd, buf, TCP_SERVER_BUFFER_SIZE, count_chunk, &st, &got);
+	check("FIN 之后 drain 返回 TCP_SERVER_EOF", rc == TCP_SERVER_EOF);
+	check("FIN 这一次没有交付字节", got == 0 && st.calls == 0);
+
+	pair_drop(&p);
+
+	/* --- accept 返回的 fd 已经是非阻塞的（第 2 条的修法） --- */
+
+	rc = pair_open(&p);
+	check("第六对连接建立", rc == 0);
+	if (rc != 0) {
+		(void)printf("      建连失败在第 %d 步，errno = %d（%s）\n", -rc, errno,
+		             strerror(errno));
+		(void)printf("\n检查项 %d，失败 %d\n", total, bad);
+		return 1;
+	}
+
+	{
+		int fl = fcntl(p.sfd, F_GETFL);
+
+		check("F_GETFL 成功", fl >= 0);
+		/* 配置证据。上面"再读一次返回 -1 / EAGAIN"是行为证据，
+		 * 两条都要：配置对了行为也可能因为别的原因对，反之亦然。 */
+		check("accept 返回的 fd 已带 O_NONBLOCK", fl >= 0 && (fl & O_NONBLOCK) != 0);
+	}
 
 	errno = 0;
 	n = tcp_server_read(p.sfd, buf, TCP_SERVER_BUFFER_SIZE);
@@ -356,7 +535,7 @@ int main(void) {
 	/* --- close 的次序：先 close 再 DEL（第 5 条） --- */
 
 	rc = pair_open(&p);
-	check("第四对连接建立", rc == 0);
+	check("第七对连接建立", rc == 0);
 	if (rc != 0) {
 		(void)printf("      建连失败在第 %d 步，errno = %d（%s）\n", -rc, errno,
 		             strerror(errno));
@@ -402,6 +581,7 @@ int main(void) {
 
 	pair_drop(&p);
 
+	(void)alarm(0);
 	(void)printf("\n检查项 %d，失败 %d\n", total, bad);
 	return bad != 0;
 }

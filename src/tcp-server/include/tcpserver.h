@@ -5,16 +5,20 @@
  * 函数体逐行沿用 2026-11-25 入库的那份（原始素材 D:\8. TCP服务器\tcp_server.c），
  * 缺陷一条都没修，全部原样留在 README 第 8 节。
  *
+ * 2026-12-14 起，其中四个函数开始承担契约（不再只是包装）：
+ * tcp_server_set_nonblock 与 tcp_server_drain 是新增的，tcp_server_accept
+ * 多切一次 O_NONBLOCK，tcp_server_read 保持单次语义不动。其余六个仍是包装。
+ *
  * 为什么现在才拆：入库时 accept、epoll_ctl、recv、close 全写在 main 的 for 循环体里，
  * 中间没有任何可单独调用的函数，于是"新连接该不该注册""这次读该不该读第二次"
  * 这两件事既没有入口也没有观测面。拆开之后它们各有返回值，可以对着回环上的一对
  * 真实连接逐条断言（tests/test_loop.c）。
  *
- * 接口的形状是"一层包装"，不是"一份契约"：
- * 八个函数都只把参数交给对应的系统调用，返回值就是系统调用的返回值，
- * errno 不被读取也不被改写。所以调用方拿到 -1 时，要知道是哪一步失败的，
- * 只能自己看 errno。这不是风格问题——它是 README 第 8 节第 3、4、10、11 条
- * 的根源：原代码把 -1 继续往下一步传，最后一个 perror 打印的是最后一步的名字。
+ * 接口的形状：六个包装 + 四个有契约的函数。包装指"把参数交给对应系统调用、
+ * 返回值就是系统调用的返回值、errno 不读不改"；有契约指"返回值分几档、
+ * 每档含义由本头文件定义"。所以调用方拿到 -1 时，包装类要知道是哪一步失败的
+ * 只能自己看 errno——这是 README 第 8 节第 3、4、10、11 条的根源：原代码把 -1
+ * 继续往下一步传，最后一个 perror 打印的是最后一步的名字。
  *
  * 术语（本文件里反复出现，先给定义）：
  *
@@ -46,8 +50,9 @@
  * 与 uint32_t 宽度不同的那次转换。 */
 #include <stdint.h>
 
-/* 一次 recv 的上限，也是驱动里栈上缓冲区的大小（1024 字节）。
- * 这个数就是 README 第 8 节第 1 条的量纲：一次事件最多取走 1024 字节。 */
+/* 一次 recv 的上限，也是驱动里栈上中转缓冲区的大小（1024 字节）。
+ * 2026-12-14 起它不再限制"一次事件能取走多少字节"——tcp_server_drain 会
+ * 循环取到空，65536 字节分成 64 段取完。它限制的是"每段多长"。 */
 #define TCP_SERVER_BUFFER_SIZE	1024
 
 /* epoll_wait 单次最多返回多少个事件。**它不是连接数上限**——真实上限是
@@ -59,6 +64,33 @@
  * Linux 上实际取 min(backlog, net.core.somaxconn)（listen(2) 的 NOTES 一节）。
  * 取 5 与"百万并发"的标题矛盾，见 README 第 8 节第 12 条。 */
 #define TCP_SERVER_BACKLOG	5
+
+/* tcp_server_drain 的返回值。它不是一个系统调用的原值，所以必须在此定义：
+ *
+ *   TCP_SERVER_EOF    对端发了 FIN（recv 返回 0）。这一侧的读方向结束，
+ *                     但写方向仍然可用（RFC 9293 §3.5 允许半关闭）。
+ *   TCP_SERVER_AGAIN  接收缓冲区已经空了（recv 返回 EAGAIN）。这不是错误，
+ *                     连接可以继续用：下一次数据到达时会再有一次事件。
+ *   -1                真错误（ECONNRESET / ENOTCONN 等），errno 由 recv 置好、
+ *                     本函数不改写。EINTR 不算错误，内部重试。
+ *
+ * 为什么 EOF 取 0：它要与 recv 的返回值语义对齐（0 = FIN），这样调用方
+ * 从 tcp_server_read 换到 tcp_server_drain 时，"0 是断开"这条判断不用改。
+ * AGAIN 取 1 是因为在"非阻塞 + 读到空"这个语境里它才是正常结束，
+ * 但 0 已经被 EOF 占用。 */
+#define TCP_SERVER_EOF		0
+#define TCP_SERVER_AGAIN	1
+
+/* 收到一段字节时的交付方式。drain 每从内核取出一段就同步调用一次，
+ * 交付完才去取下一段——所以 buf 里的内容在被下一次 recv 覆盖之前就已经
+ * 交出去了，调用方不需要（也不允许）保存这个指针。
+ *
+ * 用回调而不是"返回整个缓冲区"的原因：一次状态变化对应的字节数可能超过
+ * 任何固定容量的缓冲区（第 1 条修的正是这件事）。要求调用方给一个足够大的
+ * 缓冲区是把问题推给上游；流式交付则与容量无关。
+ *
+ * len > 0 恒成立（drain 不会用 0 长度调用它），buf 不以 NUL 结尾。 */
+typedef void (*tcp_server_sink)(void *ctx, const char *buf, size_t len);
 
 /* 建立一个 AF_INET / SOCK_STREAM 的 socket。返回 fd，失败返回 -1。
  * 返回值当前不做检查的那条缺陷在 README 第 8 节第 10 条——本函数只是把
@@ -85,12 +117,15 @@ int tcp_server_epoll_create(void);
  * 见 README 第 8 节第 4 条。 */
 int tcp_server_epoll_add(int epfd, int fd, uint32_t events);
 
-/* 接受一个连接，并按 EPOLLIN | EPOLLET 注册进 epfd。返回**新连接的 fd**。
+/* 接受一个连接，切成非阻塞，并按 EPOLLIN | EPOLLET 注册进 epfd。
+ * 返回**新连接的 fd**。
  *
- * 返回值只说 accept 的结果：注册失败被吞掉了（epoll_ctl 的返回值原来也没有人看，
- * README 第 8 节第 4 条），所以返回 -1 之后调用方无法区分"握手失败"和
- * "描述符耗尽"——后者 accept 返回 -1 并置 EMFILE。第 3 条修的时候这里要变成
- * 能表达两种失败。 */
+ * 切非阻塞是 2026-12-14 加进来的：ET 模式下"收到事件后读到 EAGAIN"
+ * 这条硬性约束（epoll(7) 的 "Level-triggered and edge-triggered" 一节）
+ * 无法在阻塞 fd 上实现——最后那次读会永久阻塞。切失败不报告：
+ * accept 本身已经失败时 fd 是 -1，这里返回 -1 之后调用方无法区分
+ * "握手失败"和"描述符耗尽"——后者 accept 返回 -1 并置 EMFILE。
+ * 第 3 条修的时候这里要变成能表达两种失败。 */
 int tcp_server_accept(int listen_fd, int epfd);
 
 /* 从 fd 读一次，最多 cap 字节，返回 recv 的原值：>0 是读到的字节数，
@@ -99,8 +134,38 @@ int tcp_server_accept(int listen_fd, int epfd);
  *
  * 本函数不追加终止符，buffer 的内容就是内核交给你的那些字节。
  * 库不做这件事是因为"补 NUL"属于调用方的输出格式，不属于传输。
- * 驱动的 printf("%s") 依赖 NUL，那条缺陷在 README 第 8 节第 7 条。 */
+ * 驱动的输出按长度写（`fwrite`），不依赖终止符——那条缺陷（README 第 8 节
+ * 第 7 条）在 2026-12-14 修掉了。 */
 int tcp_server_read(int fd, char *buf, size_t cap);
+
+/* 读到接收缓冲区空为止，每段字节同步交给 sink。
+ *
+ * 这是 README 第 8 节第 1 条（ET 配单次读，超出的数据永久滞留）与
+ * 第 6 条（-1 一律当断开）的修法落点。循环的三条出口由返回值表达：
+ * TCP_SERVER_EOF / TCP_SERVER_AGAIN / -1，含义见上面两个宏的注释。
+ * EINTR 在内部重试，不交给调用方——POSIX 的 signal(7) 把 EINTR 定义为
+ * "被信号打断，重试即可"，对一次读循环来说它不是状态。
+ *
+ * buf/cap 是内部取数的缓冲区，容量与"一次读多少字节"无关：65536 字节会
+ * 被分成 cap 大小的若干段逐段交付。cap 必须 > 0，否则返回 -1 并置 EINVAL。
+ * sink 可以传 NULL（只累计字节数，便于用例断言），此时 *total 仍会被填。
+ * total 可以为 NULL。*total 是本次调用交付的总字节数，不含任何一次 0 或 -1。
+ *
+ * 本函数要求 fd 是非阻塞的。在阻塞 fd 上它会在"已经没有数据"那一刻挂住——
+ * 这也是 tcp_server_accept 要切 O_NONBLOCK 的原因。 */
+int tcp_server_drain(int fd, char *buf, size_t cap,
+                     tcp_server_sink sink, void *ctx, size_t *total);
+
+/* 给 fd 加上 O_NONBLOCK，保留标志字里已有的其它位。
+ *
+ * 用 F_GETFL 读出当前标志、按位或上 O_NONBLOCK、再 F_SETFL 写回，而不是
+ * 直接 F_SETFL(fd, O_NONBLOCK)：后一种写法会把 O_APPEND / O_ASYNC 之类的位
+ * 一并清掉。README 第 8 节第 2 条的修法，与 http-client 2026-12-10 的第 6 条
+ * 是同一个坑。
+ *
+ * 返回 0 表示 fd 此刻是非阻塞的（包括本来就是），-1 表示失败，errno 由
+ * fcntl 置好、本函数不改写。 */
+int tcp_server_set_nonblock(int fd);
 
 /* 关掉 fd，再从 epoll 集合里删掉它。返回 epoll_ctl(DEL) 的结果。
  *

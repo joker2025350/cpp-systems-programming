@@ -1,13 +1,17 @@
 /*
- * test_api.c —— 拆库之后的接口与监听链路检查（2026-12-13 建立）
+ * test_api.c —— 接口与监听链路检查（2026-12-13 建立，2026-12-14 扩充）
  *
  * 拆库那天能离线断言的只有两类事实：拆分是否真的发生了（签名、常量、
  * "驱动能不能只靠 libtcpserver.a 链接起来"），以及不碰网络的那半条链路
  * ——建 socket、绑端口、listen、往 epoll 集合里加一项。这三步的每一个结果
  * 都能用 getsockopt / getsockname 这类"读回来再看"的方式核对，不需要对端。
  *
+ * 2026-12-14 加的是 tcp_server_set_nonblock：它要的观测面是"标志字读回来
+ * 有没有那一位、原来其它位还在不在"，全在 fcntl 这一层，同样不碰网络。
+ * tcp_server_drain 的行为需要一对真实连接，在 tests/test_loop.c。
+ *
  * 编译期就已经完成的两件事，不占检查项：
- *   - 签名契约：八个函数各取进一个显式写出完整类型的函数指针里，形参个数、
+ *   - 签名契约：十个函数各取进一个显式写出完整类型的函数指针里，形参个数、
  *     类型、返回类型任一处漂移都直接编译错误。
  *   - 头文件自足与独立链接：本文件只 #include "tcpserver.h"，链接的只有
  *     libtcpserver.a，不编译任何模块源码。头文件漏一个 include 就编不过；
@@ -22,9 +26,9 @@
  *     这里只证明它确实会给一个值）。
  *
  * 不检查的：accept 之后的读写、连接关闭、ET 的丢数据。它们要一对真实连接，
- * 在 tests/test_loop.c；"一次写 16384 字节只剩 14336"那条路径只有驱动看得见
- * （库这一层的 read 是单次 recv，没有"事件"这个概念），由 check 与 README 第 5 节
- * 的实测记录承担。
+ * 在 tests/test_loop.c；"一次写 65536 字节是否全部读出"也在那里。
+ * 驱动这一层的端到端（起进程、数输出行数）由 check 与 README 第 5 节的
+ * 实测记录承担。
  *
  * 用法：./bin/test_api
  * 输出：ok / FAIL 逐项，末行"检查项 N，失败 M"；退出码 0 表示全过。
@@ -89,7 +93,7 @@ int main(void) {
 	int port;
 	int rc;
 
-	/* 签名契约：编译期检查，不占检查项。八个函数一个不少。 */
+	/* 签名契约：编译期检查，不占检查项。十个函数一个不少。 */
 	int (*f_socket)(void) = tcp_server_socket;
 	int (*f_bind)(int, int) = tcp_server_bind_any;
 	int (*f_listen)(int, int) = tcp_server_listen;
@@ -97,10 +101,13 @@ int main(void) {
 	int (*f_epadd)(int, int, uint32_t) = tcp_server_epoll_add;
 	int (*f_accept)(int, int) = tcp_server_accept;
 	int (*f_read)(int, char *, size_t) = tcp_server_read;
+	int (*f_drain)(int, char *, size_t, tcp_server_sink, void *, size_t *) = tcp_server_drain;
+	int (*f_nonblock)(int) = tcp_server_set_nonblock;
 	int (*f_close)(int, int) = tcp_server_close;
 
 	(void)f_socket; (void)f_bind; (void)f_listen; (void)f_epcreate;
-	(void)f_epadd; (void)f_accept; (void)f_read; (void)f_close;
+	(void)f_epadd; (void)f_accept; (void)f_read; (void)f_drain;
+	(void)f_nonblock; (void)f_close;
 
 	/* 三个常量是接口的一部分：驱动拿它们定栈上缓冲区与事件数组的大小。
 	 * 单独钉住是因为 1024 这个数在 README 第 8 节第 1、16 条里各指一件事
@@ -114,6 +121,21 @@ int main(void) {
 	fd = tcp_server_socket();
 	check("tcp_server_socket 返回非负 fd", fd >= 0);
 	check("返回的 fd 是 SOCK_STREAM", sock_type(fd) == SOCK_STREAM);
+
+	/* 第 2 条在 socket 上的一次设置。字符设备与 socket 的 F_SETFL 是两段
+	 * 内核实现（setfl() 与 sock_fcntl()，2026-12-10 记过），两条路径各测一次，
+	 * 下面那段用 /dev/null 测的另一条。 */
+	{
+		int fl = fcntl(fd, F_GETFL);
+
+		check("新建 socket 的标志字里没有 O_NONBLOCK",
+		      fl >= 0 && (fl & O_NONBLOCK) == 0);
+		check("socket 上 tcp_server_set_nonblock 返回 0",
+		      tcp_server_set_nonblock(fd) == 0);
+		fl = fcntl(fd, F_GETFL);
+		check("socket 上读回标志字有 O_NONBLOCK",
+		      fl >= 0 && (fl & O_NONBLOCK) != 0);
+	}
 
 	check("tcp_server_bind_any(fd, 0) 返回 0", tcp_server_bind_any(fd, 0) == 0);
 	port = local_port(fd);
@@ -154,6 +176,46 @@ int main(void) {
 	rc = tcp_server_listen(nfd, TCP_SERVER_BACKLOG);
 	check("listen 在普通文件上返回 -1", rc == -1);
 	check("其 errno 是 ENOTSOCK", errno == ENOTSOCK);
+	(void)close(nfd);
+
+	/* --- 第 2 条：非阻塞标志，观测面是 fcntl 读回的标志字 --- */
+
+	nfd = open("/dev/null", O_RDONLY);
+	check("/dev/null 打开成功（非 socket 描述符）", nfd >= 0);
+
+	{
+		int fl = fcntl(nfd, F_GETFL);
+
+		check("初值里没有 O_NONBLOCK", fl >= 0 && (fl & O_NONBLOCK) == 0);
+		check("tcp_server_set_nonblock 返回 0", tcp_server_set_nonblock(nfd) == 0);
+
+		fl = fcntl(nfd, F_GETFL);
+		check("读回标志字里有 O_NONBLOCK", fl >= 0 && (fl & O_NONBLOCK) != 0);
+		check("重复设置仍然返回 0", tcp_server_set_nonblock(nfd) == 0);
+	}
+
+	/* "按位或"而不是"覆盖"的证据：构造一个"有 O_APPEND、没有 O_NONBLOCK"
+	 * 的标志字。覆盖式写法 F_SETFL(fd, O_NONBLOCK) 会把 O_APPEND 清掉，
+	 * 按位或写法会留下它——而"O_NONBLOCK 被加上"那项两种写法都通过，
+	 * 所以必须另外断言 O_APPEND。 */
+	{
+		int fl = fcntl(nfd, F_GETFL);
+		int set = (fl >= 0) &&
+		          fcntl(nfd, F_SETFL, (fl & ~O_NONBLOCK) | O_APPEND) == 0;
+
+		check("构造 O_APPEND 且无 O_NONBLOCK 的标志字", set);
+		if (set) (void)tcp_server_set_nonblock(nfd);
+
+		fl = fcntl(nfd, F_GETFL);
+		check("O_NONBLOCK 被加上", fl >= 0 && (fl & O_NONBLOCK) != 0);
+		check("原有的 O_APPEND 仍在（按位或而非覆盖）",
+		      fl >= 0 && (fl & O_APPEND) != 0);
+	}
+
+	errno = 0;
+	check("set_nonblock(-1) 返回 -1", tcp_server_set_nonblock(-1) == -1);
+	check("其 errno 是 EBADF", errno == EBADF);
+
 	(void)close(nfd);
 
 	/* --- epoll 实例与注册 --- */
