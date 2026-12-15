@@ -67,6 +67,11 @@ $(OUT):
 $(OUT)/%.o: src/%.c | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
+# 2026-12-15：驱动在 EMFILE 时要退避，用了 nanosleep，需要
+# _POSIX_C_SOURCE >= 199309L；-std=c11 打开 __STRICT_ANSI__，严格模式下
+# glibc 不给这个声明。只加在 main.o 上，库（tcpserver.o）仍然零宏。
+$(OUT)/main.o: CPPFLAGS += -D_POSIX_C_SOURCE=200809L
+
 $(LIB): $(LIB_OBJ)
 	$(AR) rcs $@ $^
 

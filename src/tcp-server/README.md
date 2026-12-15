@@ -9,10 +9,12 @@
 绑端口、listen、建 epoll 实例、注册、accept、读一次、读到空、切非阻塞、关闭——
 `src/main.c` 退化成薄驱动，只链接 `libtcpserver.a`。
 
-当前状态一句话：**收到事件后读到接收缓冲区为空，一次写入 65536 字节全部读出。**
+当前状态一句话：**收到事件后读到接收缓冲区为空，一次写入 65536 字节全部读出；
+accept 与 close 的失败路径各有契约——errno 保留失败原因、失败的连接不漏描述符、
+先从 epoll 集合删除再 close。**
 2026-12-14 实测：同一份客户端（写 65536 个 `X`、沉默 300 毫秒、关）打两版服务端，
 旧实现交付 3072 字节（3 行），新实现交付 65536 字节（64 行、66880 字节输出）。
-已知缺陷 21 条里已修 5 条（第 1、2、6、7、17 条），其余 16 条在「已知局限」。
+已知缺陷 21 条里已修 8 条（第 1、2、3、4、5、6、7、17 条），其余 13 条在「已知局限」。
 第二阶段按「待办」的顺序逐日推进，时间窗是 2026-12-13 ~ 2026-12-19。
 
 ## 目录结构
@@ -25,8 +27,8 @@ src/tcp-server/
 ├── src/tcpserver.c          实现（只搬系统调用 + 读循环，不含 stdout）
 ├── src/main.c               薄驱动：参数、循环、按长度输出
 └── tests/
-    ├── test_api.c           36 项：接口契约 + 监听链路 + 非阻塞标志（不碰网络）
-    ├── test_loop.c          68 项：回环上的一对真实连接，含 65536 字节验收
+    ├── test_api.c           44 项：接口契约 + 监听链路 + 非阻塞标志 + 失败通道（不碰网络）
+    ├── test_loop.c          83 项：回环上的一对真实连接，含 65536 字节验收与 EMFILE
     └── smoke.sh             5 项：命令行行为（离线）
 ```
 
@@ -35,9 +37,11 @@ socket 上流过来的字节，用例自己现写。
 
 ## 对外接口
 
-十个函数，全部定义在 `include/tcpserver.h`。前六个是**一层包装**：参数交给
-系统调用，返回值就是系统调用的返回值，`errno` 既不读也不改。后四个有契约：
-返回值分几档、每档含义由头文件定义。
+十个函数，全部定义在 `include/tcpserver.h`。前四个与 `tcp_server_read` 是**一层
+包装**：参数交给系统调用，返回值就是系统调用的返回值，`errno` 既不读也不改。
+`tcp_server_accept`、`tcp_server_drain`、`tcp_server_set_nonblock`、
+`tcp_server_close` 有契约：返回值分几档、每档含义、失败时已经做了什么清理，
+由头文件定义。
 
 | 函数 | 做什么 | 返回 |
 |---|---|---|
@@ -45,12 +49,12 @@ socket 上流过来的字节，用例自己现写。
 | `tcp_server_bind_any(int fd, int port)` | 填 `sockaddr_in`（`INADDR_ANY` + `htons((uint16_t)port)`）后 `bind` | `bind` 的结果 |
 | `tcp_server_listen(int fd, int backlog)` | `listen` | `listen` 的结果 |
 | `tcp_server_epoll_create(void)` | `epoll_create(1)` | epfd，失败 -1 |
-| `tcp_server_epoll_add(int epfd, int fd, uint32_t events)` | `epoll_ctl(ADD)` | `epoll_ctl` 的结果 |
-| `tcp_server_accept(int listen_fd, int epfd)` | `accept` + 切 `O_NONBLOCK` + 按 `EPOLLIN \| EPOLLET` 注册 | **新连接 fd** |
+| `tcp_server_epoll_add(int epfd, int fd, uint32_t events)` | `epoll_ctl(ADD)` | `epoll_ctl` 的结果（两处调用都检查它） |
+| `tcp_server_accept(int listen_fd, int epfd)` | `accept` + 切 `O_NONBLOCK` + 按 `EPOLLIN \| EPOLLET` 注册 | **新连接 fd**；失败 -1 且 errno 保留原因，已清理 |
 | `tcp_server_read(int fd, char *buf, size_t cap)` | `recv(..., cap, 0)` | `recv` 的原值：`>0` 字节数、`0` FIN、`-1` 错误 |
 | `tcp_server_drain(int fd, char *buf, size_t cap, tcp_server_sink sink, void *ctx, size_t *total)` | 循环 `recv` 到接收缓冲区为空，每段交给 `sink` | `TCP_SERVER_EOF` / `TCP_SERVER_AGAIN` / -1 |
 | `tcp_server_set_nonblock(int fd)` | `F_GETFL` → 按位或 `O_NONBLOCK` → `F_SETFL` | 0 成功，-1 失败 |
-| `tcp_server_close(int fd, int epfd)` | 先 `close` 再 `epoll_ctl(DEL)` | `DEL` 的结果（通常 -1 / `EBADF`） |
+| `tcp_server_close(int fd, int epfd)` | 先 `epoll_ctl(DEL)` 再 `close` | 0 成功；-1 且 errno 是失败那一步的原因，DEL 失败也仍会 close |
 
 三个常量：`TCP_SERVER_BUFFER_SIZE`（1024，单次读上限）、
 `TCP_SERVER_EPOLL_EVENTS`（1024，`epoll_wait` 单次返回上限）、
@@ -68,12 +72,16 @@ socket 上流过来的字节，用例自己现写。
 前者是后者的构件，也是一些调用方真正需要的语义（按段做流式解析时，段边界来自
 `recv` 的返回值，不是随便切的）。
 
-**为什么还有六个是包装。** `tcp_server_accept` 只说 `accept` 的结果：注册失败
-被吞掉了（`epoll_ctl` 的返回值原来也没有人看，第 4 条），而描述符耗尽时 `accept`
-自己返回 -1 并置 `EMFILE`——两种失败在返回值上无法区分。`tcp_server_close` 的
-返回值是那个注定失败的 `DEL`，`tcp_server_bind_any` 的 `port` 是 `int` 而不是
-`uint16_t`（这样 70000 的截断留在库里，而不是被调用方的类型系统假装拦住）。
-这些都是入库态缺陷的位置，不是设计。
+**为什么还剩四个是包装。** 它们只是把一次系统调用交出去：`socket` / `bind` /
+`listen` / `epoll_add` 的返回值就是那个系统调用的返回值，调用方自己看 `errno`。
+`tcp_server_bind_any` 的 `port` 是 `int` 而不是 `uint16_t`（这样 70000 的截断
+留在库里，而不是被调用方的类型系统假装拦住，第 14 条）。
+2026-12-15 之前 `tcp_server_accept` 与 `tcp_server_close` 也在这个名单里，它们
+正是第 3、4、5 条的落点：`accept` 的 -1 被继续交给 `set_nonblock` 与 `epoll_add`，
+errno 被后一步覆盖成 `EBADF`，描述符耗尽（`EMFILE`）与非法 fd 再也分不开；
+两处 `(void)` 把注册失败吞掉，连接"活着但不被服务"；`close` 先于 `DEL`，
+`DEL` 打在已关闭的号上必然失败，而 `close` 之后号可被复用。现在这两个函数
+各有契约（表后的头文件注释与第 8 节第 3、4、5 条）。
 
 拆分前这些事全在 `main` 的 `for` 循环体里，中间没有任何可单独调用的函数，
 于是"新连接该不该注册""这次读该不该读第二次"既没有入口也没有观测面。
@@ -178,7 +186,7 @@ cd src/tcp-server
 make              # bin/libtcpserver.a + bin/tcp-server
 make lib          # 只建 bin/libtcpserver.a
 make cli          # 只建 bin/tcp-server
-make test         # 36 + 68 项，全部链接 libtcpserver.a
+make test         # 44 + 83 项，全部链接 libtcpserver.a
 make check        # tests/smoke.sh（5 项，离线）
 make sanitize     # ASan + UBSan 重建并跑 test 与 check，产物在 bin/sanitize/
 make bench        # 暂无可比吞吐，打印原因后正常退出
@@ -192,7 +200,9 @@ make clean
 ```
 
 唯一的参数是监听端口，绑 `INADDR_ANY`。缺参数时打印 `Param Error` 并
-`return -1`（退出状态 255）。`bind` 失败退出 2，`listen` 失败退出 3。
+`return -1`（退出状态 255）。`bind` 失败退出 2，`listen` 失败退出 3，
+监听 fd 的 `epoll_ctl(ADD)` 失败退出 4（2026-12-15 新增，第 4 条）。
+运行中 `accept` 返回 `EMFILE` / `ENFILE` 时驱动睡 50 毫秒再试（第 3 条）。
 
 **这里没有 feature test macro，是实测的结果而不是照搬。** gcc 11.4.0 /
 glibc 2.35 上三种组合都是零警告：不给任何宏、只给 `-D_POSIX_C_SOURCE=200809L`、
@@ -205,12 +215,18 @@ glibc 2.35 上三种组合都是零警告：不给任何宏、只给 `-D_POSIX_C
 **那条经验不能整体照搬**，这次是编译一遍确认的。加 `fcntl` 那天又编了一遍三种
 组合，仍然零警告。
 
-唯一的例外是 `tests/test_loop.c`：它要等 100 毫秒的沉默期，用 `nanosleep`
-实现，而 `nanosleep` / `struct timespec` / `alarm` / `signal` 里前两个要
-`_POSIX_C_SOURCE >= 199309L`，`alarm` 要 200112L。`-std=c11` 打开
-`__STRICT_ANSI__`，严格模式下 glibc 不给任何 `_POSIX_C_SOURCE`，不定义这个宏时
-`nanosleep` 是隐式声明（C11 6.5.2.2p6 起不允许，实测 1 条 error）。
-这条宏只加在那一个目标上，库本身仍然零宏。
+例外有两处，都只加在单个目标上，库本身仍然零宏：
+
+- `tests/test_loop.c`：它要等 100 毫秒的沉默期，用 `nanosleep` 实现，而
+  `nanosleep` / `struct timespec` / `alarm` / `signal` 里前两个要
+  `_POSIX_C_SOURCE >= 199309L`，`alarm` 要 200112L。`-std=c11` 打开
+  `__STRICT_ANSI__`，严格模式下 glibc 不给任何 `_POSIX_C_SOURCE`，不定义这个宏时
+  `nanosleep` 是隐式声明（C11 6.5.2.2p6 起不允许，实测 1 条 error）。
+  （2026-12-15 起它还用了 `getrlimit` / `setrlimit`、`opendir` / `readdir`，
+  同样由这个宏声明。）
+- `src/main.c`：2026-12-15 在 `EMFILE` 分支用 `nanosleep` 退避 50 毫秒，
+  `main.o` 单独带 `-D_POSIX_C_SOURCE=200809L`（Makefile 里目标专属的
+  `CPPFLAGS +=`）。驱动不是库的一部分。
 
 ## 测试与验证
 
@@ -221,35 +237,45 @@ glibc 2.35 上三种组合都是零警告：不给任何宏、只给 `-D_POSIX_C
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（再叠加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wsign-conversion`，合计十二个 `-W`） |
-| `make test` | **104 项**（`test_api` 36 + `test_loop` 68），0 失败 |
+| `make test` | **127 项**（`test_api` 44 + `test_loop` 83），0 失败 |
 | `make check` | 5 项，0 失败 |
-| `make sanitize` | 0 条警告，104 + 5 项全过，无 ASan/UBSan 报告 |
+| `make sanitize` | 0 条警告，127 + 5 项全过，无 ASan/UBSan 报告 |
 | `nm -g --defined-only libtcpserver.a` | 恰好十个 `T`：与头文件一一对应 |
 | 驱动链接行 | 只有 `main.o libtcpserver.a`，没有模块源码 |
 | `nm -u libtcpserver.a` | 没有 `printf`（库不碰 stdout） |
 | 拆分前后等价性 | 同一份客户端写 16384 字节：旧实现 2 行 / 2090 字节，新实现 2 行 / 2090 字节，**逐字节相同**（2026-12-13） |
 | 一次写 65536 字节（2026-12-14） | 旧实现 3 行 / 交付 3072；新实现 **64 行 / 66880 字节 / 交付 65536** |
 | `drain` 的段数 | 65536 字节 → 64 段，每段都是满的 1024（实测两次：4096 → 4 段） |
-| 变异检验 | 四处退化分别命中 4 / 12 / 1 / 1 项（见下） |
+| 变异检验（2026-12-14） | 四处退化分别命中 4 / 12 / 1 / 1 项（见下） |
+| 变异检验（2026-12-15） | 五处退化分别命中 1 / 8 / 2 / 1 / 1 项（见「实现记录 12-15」） |
 | 空转计数 | 2 秒内 `epoll_wait` 391 次（≈195/秒，2026-11-25 测，超时仍是 5 毫秒） |
 | 端口被占 | 第二个实例 `bind` 失败，stderr `bind: Address already in use`，退出码 2 |
 
-`test_api` 的 36 项里，三条钉的是**当前**行为而不是期望行为，修掉对应缺陷时
+`test_api` 的 44 项里，两条仍钉的是**当前**行为而不是期望行为，修掉对应缺陷时
 要改写：端口 70000 被静默截成 4464（第 14 条）、`bind(-1)` 得到 `EBADF`
-而不是在库这一层被拦下（第 10 条）、同一个 fd 重复 `ADD` 得到 `EEXIST`
-（第 4 条，只证明它确实会给一个值）。另有 10 项钉 `tcp_server_set_nonblock`：
-socket 与字符设备两条内核路径各测一次（`sock_fcntl` 与 `setfl()` 是两段实现），
-以及"按位或而不是覆盖"——构造一个"有 `O_APPEND`、没有 `O_NONBLOCK`"的标志字，
-设完之后两者都必须在。`O_NONBLOCK` 那项覆盖式写法也会通过，只有 `O_APPEND`
-那项能分辨。
+而不是在库这一层被拦下（第 10 条）。同一个 fd 重复 `ADD` 得到 `EEXIST` 那两项
+钉的是包装函数的返回值可信（`epoll_ctl` 的原值），第 4 条修的是调用方有没有
+看它。另有 10 项钉 `tcp_server_set_nonblock`：socket 与字符设备两条内核路径各测
+一次（`sock_fcntl` 与 `setfl()` 是两段实现），以及"按位或而不是覆盖"——构造一个
+"有 `O_APPEND`、没有 `O_NONBLOCK`"的标志字，设完之后两者都必须在。`O_NONBLOCK`
+那项覆盖式写法也会通过，只有 `O_APPEND` 那项能分辨。2026-12-15 加的 8 项是三个
+失败通道里不需要真实连接的那半：`ADD` 到无效 epfd 得到 `EBADF`、`accept(-1)`
+直接返回 -1 且 errno 是 `EBADF`、对未注册 socket 调 `tcp_server_close` 时 DEL 的
+`ENOENT` 被报告而 fd 仍被关闭。
 
-`test_loop` 的 68 项覆盖：`tcp_server_read` 的单次语义（一次给 1024、剩 3072、
+`test_loop` 的 83 项覆盖：`tcp_server_read` 的单次语义（一次给 1024、剩 3072、
 第三次 -1/`EAGAIN`）、`tcp_server_drain` 的三种出口（`AGAIN` / `EOF` / `-1`
 配 `EINVAL`）、`cap = 0` 被挡住、`sink = NULL` 时仍累计字节数、**65536 字节一次
 读完且沉默期内无残留**、`accept` 返回的 fd 已带 `O_NONBLOCK`、LT 与 ET 的三次 /
-一次对照、FIN 之后 `read` 返回 0、`close` 之后 `DEL` 得到 `EBADF` 且 fd 已不在
-集合里、监听 fd 关闭后 `accept` 返回 `EBADF`。它不需要 fork：两端在同一个进程里，
-`connect` 在 backlog 里排着，`accept` 把它取走，顺序完全确定。
+一次对照、FIN 之后 `read` 返回 0、`tcp_server_close` 返回 0 且 fd 已失效、集合里
+没有这项、监听 fd 关闭后 `accept` 返回 `EBADF` 且集合不变。2026-12-15 加的是
+两个需要真实连接的状态：**EMFILE**（把 `RLIMIT_NOFILE` 软限压到 64 并用
+`/dev/null` 占满描述符表 → `accept` 返回 -1 且 errno 是 `EMFILE`，集合不变；
+关掉一个占位 fd 后同一个监听 fd 接上排队的连接、数据可读事件照常报告）与
+**注册失败回收**（传无效 epfd 让 `epoll_ctl(ADD)` 以 `EBADF` 失败 → `accept`
+返回 -1 并保留 `EBADF`，`/proc/self/fd` 的计数前后相同，即刚 accept 到的 fd
+已被关闭）。它不需要 fork：两端在同一个进程里，`connect` 在 backlog 里排着，
+`accept` 把它取走，顺序完全确定。
 
 **墙钟上限 20 秒，`SIGALRM` 的处置写在用例里。** 写 65536 字节那一步在"接收方
 完全不读"的坏实现下会阻塞在 `write` 里（客户端 fd 是阻塞的），进程会挂住而不是
@@ -397,6 +423,60 @@ ET 了"，`epoll_wait` 的返回里找不到答案（见第 5 节）；能钉住
 把第 1 条修好，第 7 条立刻从"潜在"变成"必然"。所以修一组相互关联的缺陷时，
 先列出"原来的侥幸依赖哪几个条件"，再看新写法还留不留这些条件。
 
+### 2026-12-15 修第 3、4、5 条
+
+这三条都是"出错路径没有人看"：`accept` 失败后 errno 被后续调用覆盖，两处
+`epoll_ctl` 的返回值被 `(void)` 吞掉，`close` 排在 `DEL` 前面。它们改变的是
+库的失败通道，所以三处一起做；`tcp_server_close` 的返回值语义（原来是"那个
+注定失败的 DEL 的结果"，现在是"0 或 -1+errno"）随之改变，旧的"钉当前行为"
+断言改写成正面断言。
+
+| 改动 | 原因 |
+|---|---|
+| `tcp_server_accept`：`accept` 返回 -1 时直接返回 -1，不再调用 `set_nonblock` / `epoll_add` | 第 3 条。旧路径下 accept 的 `EMFILE` 会被 `set_nonblock(-1)` 的 `EBADF` 覆盖，调用方分不出"描述符耗尽"和"fd 无效" |
+| `tcp_server_accept`：`set_nonblock` 失败与 `epoll_add` 失败都 `close(clientfd)`、保存 errno 后返回 -1 | 第 4 条。失败若不关 fd，每失败一次漏一个描述符——而描述符不够（`EMFILE`）恰是失败高发的时候；注册失败的连接"活着但不被服务" |
+| `tcp_server_accept` 头文件写明三档返回与 errno 来源；`EMFILE` / `ENFILE` 时调用方应退避 | 第 3 条需要调用方能按 errno 分支；监听 fd 仍可读，不该忙等 |
+| 驱动：监听 fd 的 `epoll_ctl(ADD)` 检查返回值，失败 `perror` 并以退出码 4 退出 | 第 4 条三处调用点之一。失败意味着进程活着却永远收不到连接 |
+| 驱动：`tcp_server_accept` 返回 -1 时看 errno，`EMFILE` / `ENFILE` 睡 50 毫秒再试，其余下一轮 | 第 3 条的"退避"。监听 fd 水平触发仍就绪，不睡会 100% 占满 CPU。`nanosleep` 让 `main.o` 单独带 `-D_POSIX_C_SOURCE=200809L`，库仍然零宏 |
+| 驱动：`tcp_server_close` 失败时 `perror("tcp_server_close")` | 第 4 条：DEL 与 close 的失败都要有出口 |
+| `tcp_server_close`：先 `epoll_ctl(DEL)` 再 `close`；DEL 失败仍 `close`，返回 -1 且 errno 是失败那一步 | 第 5 条。旧顺序下 DEL 打在已关闭的号上必然 EBADF，且 POSIX `close()` 之后号可被复用，DEL 可能删掉新连接的注册；第 4 条要求 DEL 失败可报告，何况不能因为集合操作失败就漏描述符 |
+
+**库的公开入口没变（仍是十个），变的是 `accept` 与 `close` 的返回值契约。**
+所以 `nm` 的机械验收照旧，头文件注释与接口表改了。
+
+**用例为什么必须制造 `EMFILE`。** 变异 m1（去掉 `if (clientfd < 0) return -1;`，
+恢复旧行为）只命中 1 项且命中在 EMFILE 用例上：`accept(-1)` 那两项在旧行为下
+照样通过，因为 `accept(-1)` 的 errno 本来就是 `EBADF`，被后面覆盖成 `EBADF`
+看不出差别；只有 `EMFILE` 会被覆盖成 `EBADF`。换言之**这条缺陷的观测面只有在
+"accept 的原 errno 不是 EBADF"时才存在**。
+
+**`epoll_ctl(DEL)` 打在一个不能进 epoll 的文件上是 `EPERM`，不是 `ENOENT`。**
+第一版"DEL 未注册 fd → ENOENT"用 `/dev/null` 做靶子，实测 errno = 1
+（`EPERM`）——内核在查成员关系之前先拒绝这个文件类型。换成未注册的 socket
+才是 `ENOENT`。测试靶子选错会让"errno 保留"那条断言报错，而实现是对的。
+
+**变异检验（五处，各改坏一次）：**
+
+| 变异 | 改法 | 结果 |
+|---|---|---|
+| m1 | `accept` 失败不提前返回（继续走 `set_nonblock` / `epoll_add`） | `test_loop` 1 项 FAIL（EMFILE 的 errno 被覆盖） |
+| m2 | `epoll_add` 的返回值不再检查（条件恒假） | `test_loop` 8 项 FAIL（连接未注册，事件报告全部落空） |
+| m3 | 恢复旧顺序：先 `close` 再 `epoll_ctl(DEL)` | `test_api` 1 项 + `test_loop` 1 项 FAIL |
+| m4 | `close` 里忽略 DEL 的失败（只在 DEL 成功时返回 -1） | `test_api` 1 项 FAIL（DEL 未注册 fd 应返回 -1） |
+| m5 | `epoll_add` 失败分支不 `close(clientfd)` | `test_loop` 1 项 FAIL（fd 计数 +1） |
+
+四条读法：
+
+- **m1 只有 1 项**，说明第 3 条的验收完全落在 EMFILE 这个"原 errno 不是 EBADF"
+  的场景上（见上）。
+- **m2 有 8 项**：注册被跳过之后，后面每一组依赖"事件能到达"的用例跟着垮，
+  说明注册是整条链路的入口，不是一条孤立断言。
+- **m3 命中两处**：`test_api` 靠 DEL 自己的 errno 分辨顺序（先 close 时 `DEL`
+  得 `EBADF`），`test_loop` 靠返回值（旧顺序返回 -1）。一个测 errno、一个测
+  返回值，两条一起才能钉住"顺序改了且结果如实返回"。
+- **m4 / m5 各 1 项**，分别对应"DEL 失败被报告"与"注册失败不漏 fd"这两个
+  新断言；没有这两个断言，删掉对应代码其余 126 项全绿。
+
 ## 已知局限
 
 按"触发了会怎样"分组：第一组丢数据或让连接失控，第二组把错误状态当成正常状态，
@@ -429,11 +509,26 @@ ET 了"，`epoll_wait` 的返回里找不到答案（见第 5 节）；能钉住
    直接交给 `epoll_ctl(ADD, -1)`，后者返回 `EBADF`，而返回值又不检查（第 4 条）。
    结果是：一次暂时性的 `ECONNABORTED` 之后，这个连接被静默丢弃，对端等到超时。
    位置：`tcp_server_accept`（`src/tcpserver.c`），-1 一路传到 `tcp_server_epoll_add`。
+   **已修（2026-12-15）**：`accept` 返回 -1 时立刻返回 -1，errno 原样保留；
+   驱动按 errno 分支：`EMFILE` / `ENFILE` 退避 50 毫秒，其它原因等下一个事件。
+   依据：POSIX `accept()` 的失败原因只在 errno 里，后续任何一次系统调用都会
+   把它覆盖掉。验证：`test_loop` 把 `RLIMIT_NOFILE` 压到 64 并占满描述符 →
+   `accept` 返回 -1 且 errno 是 `EMFILE`，释放一个 fd 后同一个监听 fd 立刻能接；
+   `test_api` 里有 `accept(-1)` → `EBADF`；变异 m1（去掉提前返回）命中 1 项
+   （EMFILE 用例——`accept(-1)` 那两项在旧行为下照样通过）。
 4. **三处 `epoll_ctl` 的返回值全不检查。** `ADD` 失败（`ENOMEM`、`ENOSPC`——内核
    `max_user_watches` 到顶）时 fd 没有进集合，此后永远收不到事件，连接"活着但
    不被服务"，对端看到的是连接建立成功然后永远没有响应。`DEL` 失败同理。
    位置：`tcp_server_epoll_add` 与 `tcp_server_accept` 内部的 `(void)`、`src/main.c`
    对监听 fd 的那次 `(void)tcp_server_epoll_add`。
+   **已修（2026-12-15）**：三处调用点都检查返回值——`tcp_server_accept` 里
+   `set_nonblock` 与 `epoll_add` 任一失败都 `close(clientfd)`、保留 errno 后
+   返回 -1；驱动对监听 fd 的 ADD 失败 `perror` 并以退出码 4 退出；`tcp_server_close`
+   检查 DEL 的返回值（失败仍 close，返回 -1 且 errno 是失败那一步）。验证：
+   `test_loop` 传无效 epfd 让 `epoll_add` 以 `EBADF` 失败 → accept 返回 -1 /
+   `EBADF` 且 `/proc/self/fd` 计数不变；`test_api` 对未注册 socket 调 close →
+   -1 / `ENOENT` 且 fd 仍被关闭；变异 m2（忽略 ADD 返回值）命中 8 项、
+   m4（忽略 DEL 失败）命中 1 项、m5（注册失败不关 fd）命中 1 项。
 5. **`close` 在 `epoll_ctl(DEL)` 之前。** `close` 会把 fd 从所有 epoll 集合里移除
    （`epoll(7)` 的 "Q6: Will closing a file descriptor cause it to be removed from all
    epoll sets?" 一节：只要没有别的 fd 指向同一个打开文件描述，就移除）。所以
@@ -441,6 +536,11 @@ ET 了"，`epoll_wait` 的返回里找不到答案（见第 5 节）；能钉住
    POSIX `close()` 之后该 fd 号立即可被复用，`accept` 拿到的下一个连接很可能就是
    同一个号——此时 `DEL` 删掉的是**新连接**的注册。正确顺序是 `DEL` 然后 `close`，
    或者只 `close`。位置：`tcp_server_close`（`src/tcpserver.c`）。
+   **已修（2026-12-15）**：顺序改成先 `DEL` 再 `close`，返回值 0 表示两步都成功，
+   -1 且 errno 是失败那一步的原因；DEL 失败（`ENOENT`）时 fd 仍被关闭。
+   验证：`test_loop` 的 `tcp_server_close` 返回 0、fd 随后 `EBADF`、集合空；
+   `test_api` 对未注册 socket 调 close → -1 / `ENOENT`、fd 已关；变异 m3
+   （恢复旧顺序）命中 2 项。
 6. **`recv` 返回 -1 时一律当断开。**
    **已修（2026-12-14）**：退出条件改成三条——`0` 是 FIN（`TCP_SERVER_EOF`）、
    `EAGAIN` / `EWOULDBLOCK` 是读空（`TCP_SERVER_AGAIN`）、`EINTR` 重试、
@@ -550,8 +650,8 @@ ET 了"，`epoll_wait` 的返回里找不到答案（见第 5 节）；能钉住
 - [x] 修第 1、2、6、17 条（一组）：clientfd 设 `O_NONBLOCK`，循环 `recv` 到
       `EAGAIN`，区分 `EAGAIN` / `EINTR` / 真错误，为半包留状态。验证方式：
       一次写 65536 字节，断言全部读出（2026-12-14；第 7 条一并修，理由见实现记录）
-- [ ] 修第 3、4、5 条：`accept` 检查 `EMFILE` 并有退避、`epoll_ctl` 全部检查、
-      调换 `DEL` 与 `close` 的顺序
+- [x] 修第 3、4、5 条：`accept` 检查 `EMFILE` 并有退避、`epoll_ctl` 全部检查、
+      调换 `DEL` 与 `close` 的顺序（2026-12-15）
 - [x] 修第 7 条：`recv` 之后按返回长度补 NUL，或者用 `%.*s` / `fwrite` 按长度输出
       （2026-12-14，选了 `fwrite`——`%.*s` 会把数据里的 0 字节当成结尾而截断）
 - [ ] 修第 8、9 条：`epoll_wait` 按 `errno` 分支；显式处理 `EPOLLERR` / `EPOLLHUP`

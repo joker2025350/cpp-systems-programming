@@ -17,13 +17,21 @@
  *     libtcpserver.a，不编译任何模块源码。头文件漏一个 include 就编不过；
  *     库里缺一个符号就链接失败。
  *
- * 检查项里有三条不是在"期望的行为"，而是在钉**当前**的行为，等对应缺陷
+ * 检查项里有两条不是在"期望的行为"，而是在钉**当前**的行为，等对应缺陷
  * 修掉时必须改写而不是照抄：
  *   - 端口 70000 被静默截成 4464（第 14 条：htons 的形参是 uint16_t）；
  *   - 对 -1 调 bind 得到 EBADF 而不是在库这一层被拦下（第 10 条：socket 的
- *     返回值不检查，-1 被当成描述符继续用）；
- *   - 同一个 fd 重复 ADD 得到 EEXIST（第 4 条：epoll_ctl 的返回值从来没有人看，
- *     这里只证明它确实会给一个值）。
+ *     返回值不检查，-1 被当成描述符继续用）。
+ * 同一个 fd 重复 ADD 得到 EEXIST 那两项不是钉缺陷：tcp_server_epoll_add 本来
+ * 就原样返回 epoll_ctl 的值，2026-12-15 之前的问题是调用方（accept 内部与驱动）
+ * 不看这个返回值（第 4 条），现在那两处都检查了——本文件另加了"未注册 fd 调
+ * tcp_server_close → DEL 的 ENOENT 被报告、fd 仍被关闭"来钉 close 侧的契约。
+ *
+ * 2026-12-15 加的是三个失败通道里不需要真实连接的那半：accept(-1) 直接返回
+ * -1 且 errno 保留 accept 的原因（第 3 条），listen 的 ADD / 无效 epfd 的 ADD
+ * 都给出 epoll_ctl 的 errno（第 4 条），close 一个未注册 fd 时 DEL 失败被报告、
+ * 但 fd 仍被关闭（第 4、5 条）。accept 的 EMFILE、注册失败后的 fd 回收、DEL
+ * 与 close 的顺序需要真实连接，在 tests/test_loop.c。
  *
  * 不检查的：accept 之后的读写、连接关闭、ET 的丢数据。它们要一对真实连接，
  * 在 tests/test_loop.c；"一次写 65536 字节是否全部读出"也在那里。
@@ -234,6 +242,43 @@ int main(void) {
 	rc = tcp_server_epoll_add(epfd, -1, EPOLLIN);
 	check("ADD(-1) 返回 -1", rc == -1);
 	check("ADD(-1) 的 errno 是 EBADF", errno == EBADF);
+
+	/* 无效的 epfd：tcp_server_epoll_add 原样返回 epoll_ctl 的 EBADF（第 4 条
+	 * 要求调用方检查这个值；这里钉住值是可信的）。 */
+	errno = 0;
+	rc = tcp_server_epoll_add(-1, fd, EPOLLIN);
+	check("ADD 到无效 epfd 返回 -1", rc == -1);
+	check("其 errno 是 EBADF", errno == EBADF);
+
+	/* --- 第 3 条：accept 的失败通道（不需要真实连接的那半） --- */
+
+	/* -1 不是合法的监听 fd，accept 直接以 EBADF 失败；库立刻返回 -1，
+	 * errno 不再被 set_nonblock / epoll_add 的后续失败覆盖。 */
+	errno = 0;
+	rc = tcp_server_accept(-1, epfd);
+	check("第 3 条：accept(-1) 返回 -1", rc == -1);
+	check("第 3 条：其 errno 是 EBADF", errno == EBADF);
+
+	/* --- 第 4、5 条：close 的失败通道 --- */
+
+	/* 一个本来就没注册进 epfd 的 socket：DEL 以 ENOENT 失败（返回值 -1、
+	 * errno 保留 ENOENT），但 close 仍然发生——不能因为集合操作失败就漏
+	 * 描述符。这两项同时钉住"先 DEL 再 close"与"DEL 失败不吞"。
+	 * 这里必须用 socket 而不是 /dev/null：对 /dev/null 这种不能进 epoll 的
+	 * 文件，内核在查成员关系之前就以 EPERM 拒绝（实测 errno = 1），
+	 * 测不到 ENOENT 那条分支。 */
+	{
+		int nfd3 = socket(AF_INET, SOCK_STREAM, 0);
+
+		check("建一个未注册的 socket 作为 fd", nfd3 >= 0);
+		errno = 0;
+		rc = tcp_server_close(nfd3, epfd);
+		check("第 4、5 条：DEL 未注册 fd 返回 -1", rc == -1);
+		check("第 4、5 条：其 errno 是 ENOENT", errno == ENOENT);
+		errno = 0;
+		check("第 4、5 条：DEL 失败也照样 close 了",
+		      fcntl(nfd3, F_GETFD) == -1 && errno == EBADF);
+	}
 
 	(void)close(epfd);
 	(void)close(fd);

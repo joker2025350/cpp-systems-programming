@@ -5,6 +5,19 @@
  * 入库：2026-11-25（第 1 阶段第 3 天，单文件程序）
  * 拆库：2026-12-13（第 2 阶段 tcp-server 窗口第 1 天）
  * 修缺陷：2026-12-14（窗口第 2 天，第 1、2、6、7、17 条）
+ * 修缺陷：2026-12-15（窗口第 3 天，第 3、4、5 条）
+ *
+ * 2026-12-15 修的是三个"出错路径没有人看"的口子：
+ *   第 3 条：accept 失败（典型是 EMFILE / ENFILE 描述符耗尽）时原代码把 -1
+ *           继续交给下面两步，errno 被后一步覆盖成 EBADF，失败原因丢失；
+ *           现在 accept 一失败就返回 -1，errno 原样保留。
+ *   第 4 条：set_nonblock 与 epoll_add 的返回值原先是 (void) 吞掉的。现在两步
+ *           任一失败都会关掉刚 accept 出来的 fd（不留泄漏）、保留失败那一步的
+ *           errno、返回 -1；close 里 DEL 的返回值同样检查。
+ *   第 5 条：close 与 epoll_ctl(DEL) 换序——先 DEL 再 close。原顺序下 DEL 打在
+ *           已经关掉的号上必然 EBADF；更要紧的是 POSIX close() 之后该号立即可
+ *           被复用，若下一个 accept 拿到同一个号，DEL 删掉的是新连接的注册。
+ *   剩下 16 条原样，编号不重排。
  *
  * 拆库只做了三件事：
  *
@@ -91,21 +104,38 @@ int tcp_server_accept(int listen_fd, int epfd) {
 	memset(&client_addr, 0, sizeof(struct sockaddr_in));
 	client_len = (socklen_t)sizeof(client_addr);
 
-	/* 返回值不检查，原样往下传（第 3 条）：accept 失败时这里是 -1，
-	 * 下面那次 epoll_ctl 会拿 -1 去 ADD，返回 EBADF，而返回值又被丢掉。 */
+	/* 第 3 条：accept 失败先返回 -1，errno 原样保留（POSIX accept()：
+	 * EMFILE / ENFILE 是描述符耗尽，ECONNABORTED 是握手中被对端复位，
+	 * EINTR 是信号打断，EBADF / EINVAL 是调用方的错）。不能拿这个 -1 去
+	 * 走下面两步——那会把 errno 覆盖成 EBADF，调用方再也分不出 EMFILE。 */
 	clientfd = accept(listen_fd, (struct sockaddr *)&client_addr, &client_len);
+	if (clientfd < 0) return -1;
 
 	/* 第 2 条：ET 注册的前提是非阻塞 fd——"一次事件读到 EAGAIN"这条约束
 	 * 在阻塞 fd 上做不到，最后那次读会永久挂住（epoll(7) 的
 	 * "Level-triggered and edge-triggered" 一节）。切在注册之前：注册之后
 	 * 若第一次事件立刻到达，读的那一侧必须已经是非阻塞的。
-	 * 失败不报告——accept 已经出错时 clientfd 是 -1，这里必然以 EBADF 失败，
-	 * 与第 3 条是同一个出口（返回值只有 clientfd 一个通道）。 */
-	(void)tcp_server_set_nonblock(clientfd);
+	 * 第 4 条：失败必须报告，并且把刚 accept 到的 fd 关掉——否则每失败一次
+	 * 就漏一个描述符，而 EMFILE 恰恰就是描述符不够用的时候。 */
+	if (tcp_server_set_nonblock(clientfd) < 0) {
+		int saved = errno;
 
-	/* 注册失败不报告（第 4 条）。events 掩码是 EPOLLIN | EPOLLET，
+		(void)close(clientfd);
+		errno = saved;
+		return -1;
+	}
+
+	/* 第 4 条：注册失败（ENOMEM、ENOSPC —— 内核 max_user_watches 到顶）
+	 * 时 fd 没有进集合，从此收不到事件，"活着但不被服务"。同样关掉 fd、
+	 * 保留 epoll_ctl 的 errno 后返回 -1。events 掩码是 EPOLLIN | EPOLLET，
 	 * 与入库态逐位相同；tests/test_loop.c 用行为对照验这个掩码的效果。 */
-	(void)tcp_server_epoll_add(epfd, clientfd, EPOLLIN | EPOLLET);
+	if (tcp_server_epoll_add(epfd, clientfd, EPOLLIN | EPOLLET) < 0) {
+		int saved = errno;
+
+		(void)close(clientfd);
+		errno = saved;
+		return -1;
+	}
 
 	return clientfd;
 }
@@ -182,15 +212,29 @@ int tcp_server_close(int fd, int epfd) {
 	struct epoll_event ev;
 	int rc;
 
-	/* 先 close，再 DEL：顺序与原文相同，第 5 条没有修。 */
-	(void)close(fd);
-
 	ev.events = EPOLLIN;
 	ev.data.fd = fd;
 	rc = epoll_ctl(epfd, EPOLL_CTL_DEL, fd, &ev);
 
-	/* 上面那次 close 成功之后，这个 fd 号已经不在集合里，DEL 以 EBADF 失败；
-	 * 若这个号已经被下一个 accept 复用，DEL 删掉的是**新连接**的注册。
-	 * 两种情况都返回 rc，调用方可以看到，但驱动不看它。 */
-	return rc;
+	/* 第 5 条：先 DEL 再 close。epoll(7) 的 Q6 说明 close 会把 fd 从所有
+	 * epoll 集合里移除，所以旧顺序（先 close 再 DEL）的 DEL 必然以 EBADF
+	 * 失败；更实际的是 POSIX close() 之后这个号立即可被复用，若下一个
+	 * accept 正好拿到同一个号，那次 DEL 删掉的是新连接的注册。
+	 *
+	 * 第 4 条：DEL 的返回值要检查。DEL 失败（典型是 ENOENT：这个 fd 本来就没
+	 * 注册过；或 EBADF：fd 或 epfd 无效）时 fd 仍然要 close，不能因为集合
+	 * 操作失败就漏掉描述符。两步都失败时报 DEL 的原因（第一处失效点）。
+	 * 返回值：0 = 已从集合移除且已关闭；-1 = 至少一步失败，errno 是失败的
+	 * 那一步的 errno；无论返回值如何，只要 close 本身没失败，fd 就已关闭。 */
+	{
+		int del_err = errno;
+		int close_rc = close(fd);
+
+		if (rc < 0) {
+			errno = del_err;
+			return -1;
+		}
+		if (close_rc < 0) return -1;
+		return 0;
+	}
 }

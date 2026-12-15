@@ -10,6 +10,12 @@
  *   - EAGAIN 不再被当成断开：只有 EOF 与真错误才关连接；
  *   - 输出按长度交出去（fwrite），不再依赖缓冲区尾部的 NUL。
  *
+ * 2026-12-15 改的是三个错误路径（第 3、4、5 条）：
+ *   - 监听 fd 的 epoll_ctl(ADD) 失败时打印原因并以退出码 4 退出；
+ *   - tcp_server_accept 返回 -1 时看 errno：EMFILE / ENFILE 退避 50 毫秒
+ *     再试（监听 fd 仍就绪，不睡会 100% 占满 CPU），其它原因直接下一轮；
+ *   - tcp_server_close 失败（DEL 或 close）时打印原因。
+ *
  * 仍在的缺陷：
  *   - printf 还在读路径上（第 18 条），每段一次；
  *   - epoll_wait 返回 -1 无条件 continue，不看 errno（第 8 条）；
@@ -23,8 +29,14 @@
 
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>		/* EMFILE / ENFILE */
+#include <time.h>		/* struct timespec / nanosleep（EMFILE 退避） */
 
 #include <sys/epoll.h>		/* epoll_wait / EPOLLIN / struct epoll_event */
+
+/* 本文件要 nanosleep，所以 main.o 单独带 -D_POSIX_C_SOURCE=200809L
+ * （见 Makefile）：-std=c11 打开 __STRICT_ANSI__，严格模式下 glibc 不给
+ * POSIX 声明。库本身仍然零宏。 */
 
 /* 每读到一段就交到这里。用 fwrite 而不是 printf("%s") 是第 7 条的修法：
  * C11 7.21.6.1p8 要求 %s 的参数指向"以空字符结尾的字符数组"，而 recv 不追加
@@ -118,8 +130,13 @@ int main(int argc, char *argv[]) {
 	struct epoll_event events[TCP_SERVER_EPOLL_EVENTS] = {0};
 
 	/* 监听描述符按 EPOLLIN（水平触发）注册：它是一个"总等着被 accept"的 fd，
-	 * 用 ET 会丢掉同一批里第 2 个及以后的连接。返回值不看，第 4 条。 */
-	(void)tcp_server_epoll_add(epfd, sockfd, EPOLLIN);
+	 * 用 ET 会丢掉同一批里第 2 个及以后的连接。
+	 * 第 4 条：注册失败时监听 fd 没进集合，进程活着却永远收不到连接——
+	 * 必须报错退出。错误码 4 是第 11 条"统一出口"落地前的临时值。 */
+	if (tcp_server_epoll_add(epfd, sockfd, EPOLLIN) < 0) {
+		perror("epoll_ctl(ADD listen)");
+		return 4;
+	}
 
 	while (1) {
 
@@ -131,9 +148,25 @@ int main(int argc, char *argv[]) {
 
 			if (events[i].data.fd == sockfd) { // listen
 
-				/* accept + 按 EPOLLIN | EPOLLET 注册都在库里面。
-				 * 返回的连接 fd 不用再做什么，所以没有变量接它。 */
-				(void)tcp_server_accept(sockfd, epfd);
+				/* accept + 切非阻塞 + 按 EPOLLIN | EPOLLET 注册都在库里面。
+				 * 成功时连接已注册，驱动不再需要这个 fd 号，只用返回值判断成败。
+				 * 第 3 条：-1 的 errno 说明原因。EMFILE / ENFILE 是描述符耗尽
+				 * （RLIMIT_NOFILE 或系统级限制），监听 fd 仍处于可读状态，立刻
+				 * 重试会 100% 占满 CPU：退避 50 毫秒再试。ECONNABORTED / EINTR
+				 * 是暂时性失败，下一个事件再说；EBADF 之类的编程错误留给第 11 条
+				 * 的统一错误出口。 */
+				int clientfd = tcp_server_accept(sockfd, epfd);
+
+				if (clientfd < 0) {
+					if (errno == EMFILE || errno == ENFILE) {
+						struct timespec ts;
+
+						ts.tv_sec = 0;
+						ts.tv_nsec = 50 * 1000 * 1000L;
+						(void)nanosleep(&ts, NULL);
+					}
+					continue;
+				}
 
 			} else {
 
@@ -154,8 +187,11 @@ int main(int argc, char *argv[]) {
 					continue;
 				}
 
-				/* TCP_SERVER_EOF（对端 FIN）或 -1（真错误）：关连接。 */
-				(void)tcp_server_close(clientfd, epfd);
+				/* TCP_SERVER_EOF（对端 FIN）或 -1（真错误）：关连接。
+				 * 第 4、5 条：DEL 与 close 的失败都报告出来。 */
+				if (tcp_server_close(clientfd, epfd) < 0) {
+					perror("tcp_server_close");
+				}
 
 			}
 

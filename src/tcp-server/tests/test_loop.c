@@ -15,13 +15,23 @@
  *     "库动手了"；
  *   - 新增 65536 字节的验收：一次状态变化对应的字节全部读出，段数不设上限。
  *
+ * 2026-12-15 修第 3、4、5 条之后的改写：
+ *   - 原来那组"close 在 DEL 之前"的断言（返回 -1 / EBADF）改成正面断言：
+ *     tcp_server_close 返回 0、fd 已失效、集合里没有这项；另加"DEL 失败
+ *     （未注册 fd → ENOENT）时 fd 仍被关闭"在 test_api；
+ *   - 新增 accept 的 EMFILE 用例：把 RLIMIT_NOFILE 压低并耗尽描述符，accept
+ *     返回 -1 且 errno 是 EMFILE（不是被后续步骤覆盖的 EBADF），释放一个
+ *     描述符后同一个监听 fd 立刻能接；这里验证的是"errno 保留了失败原因"，
+ *     "退避 50 毫秒"在驱动里，无法离线判定（要起进程并制造 EMFILE）。
+ *   - 新增"accept 成功但注册失败"用例：传一个无效 epfd，accept 必须返回 -1
+ *     并保留 epoll_ctl 的 EBADF，且刚 accept 到的 fd 已被关闭（/proc/self/fd
+ *     计数不变）。
+ *
  * 仍然钉"当前行为、修掉对应缺陷时要改写"的项（都标了条号）：
  *   - ET 的报数语义（LT 每次报、ET 报一次）：这是内核的行为，不是缺陷，
  *     留着是因为它是第 1 条机理的证据；
- *   - close 在 DEL 之前（第 5 条）：tcp_server_close 的返回值是 DEL 的结果，
- *     而 DEL 必然以 EBADF 失败；
- *   - accept 的失败原样下传（第 3 条）：监听 fd 关掉之后 accept 返回 -1 + EBADF，
- *     库不吞掉它，也不把它换成一个更有意义的状态。
+ *   - 监听 fd 关闭后 accept 返回 -1 / EBADF（第 3 条修好后这是期望行为，
+ *     不再是"原样下传"的证据，见下面那一组的注释）。
  *
  * 一条被实测推翻的假设，记在这里免得再犯：**epoll_wait 的返回里没有 EPOLLET。**
  * 第一版用例去 epoll_wait 返回的 events.events 里找 EPOLLET 位，实测 FAIL——
@@ -53,8 +63,10 @@
 #include <signal.h>
 #include <unistd.h>
 #include <time.h>
+#include <dirent.h>		/* opendir / readdir（/proc/self/fd 计数） */
 
 #include <sys/socket.h>
+#include <sys/resource.h>	/* getrlimit / setrlimit / RLIMIT_NOFILE */
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/epoll.h>
@@ -217,6 +229,24 @@ static void pair_drop(struct pair *p) {
 	if (p->sfd >= 0) (void)close(p->sfd);
 	if (p->lfd >= 0) (void)close(p->lfd);
 	if (p->epfd >= 0) (void)close(p->epfd);
+}
+
+/* 当前进程打开的 fd 数量（/proc/self/fd 里的目录项，"."与".."不算）。
+ * opendir 自己会多开一个 fd，但每次调用都多这一个，前后相减抵消。
+ * 用来验证"accept 失败路径不漏描述符"——没有这个计数，"库关没关那个 fd"
+ * 在进程内没有别的观测面。返回 -1 表示 /proc 不可用。 */
+static int open_fd_count(void) {
+
+	DIR *d = opendir("/proc/self/fd");
+	struct dirent *de;
+	int n = 0;
+
+	if (d == NULL) return -1;
+	while ((de = readdir(d)) != NULL) {
+		if (de->d_name[0] != '.') n++;
+	}
+	(void)closedir(d);
+	return n;
 }
 
 static void sleep_ms(long ms) {
@@ -532,7 +562,7 @@ int main(void) {
 
 	pair_drop(&p);
 
-	/* --- close 的次序：先 close 再 DEL（第 5 条） --- */
+	/* --- close 的次序：先 DEL 再 close（第 4、5 条的修法） --- */
 
 	rc = pair_open(&p);
 	check("第七对连接建立", rc == 0);
@@ -550,21 +580,21 @@ int main(void) {
 
 		errno = 0;
 		rc = tcp_server_close(p.sfd, p.epfd);
-		check("第 5 条：tcp_server_close 返回 -1", rc == -1);
-		check("第 5 条：其 errno 是 EBADF（DEL 打在已关闭的 fd 上）", errno == EBADF);
+		/* 旧顺序（先 close 再 DEL）在这里返回 -1 / EBADF：DEL 打在已关闭
+		 * 的号上。现在 DEL 先做、fd 还在集合里，返回 0。 */
+		check("第 4、5 条：tcp_server_close 返回 0", rc == 0);
 		p.sfd = -1;
 
 		errno = 0;
 		check("第 5 条：close 之后这个号确实无效", fcntl(closed_fd, F_GETFD) == -1);
 		check("第 5 条：其 errno 是 EBADF", errno == EBADF);
 
-		/* close 自己会把 fd 从所有 epoll 集合里移除（epoll(7) 的 Q6），所以
-		 * DEL 是多余动作——这一项是它的机械证据：集合里已经没有这项。 */
-		check("第 5 条：集合里不再有这项（close 已移除）",
-		      epoll_wait(p.epfd, &ev, 1, 0) == 0);
+		/* 期望的行为不是"close 顺带删掉了"，而是 DEL 成功之后集合里已没有
+		 * 这一项；两项合起来才说明 DEL 真的在 close 之前执行且成功。 */
+		check("第 5 条：集合里不再有这项", epoll_wait(p.epfd, &ev, 1, 0) == 0);
 	}
 
-	/* --- accept 的失败原样下传（第 3 条） --- */
+	/* --- accept 的失败原样下传（第 3 条修法之后：失败通道契约） --- */
 
 	{
 		int closed_lfd = p.lfd;
@@ -577,9 +607,117 @@ int main(void) {
 		rc = tcp_server_accept(closed_lfd, p.epfd);
 		check("第 3 条：监听 fd 关闭后 accept 返回 -1", rc == -1);
 		check("第 3 条：其 errno 是 EBADF", errno == EBADF);
+		check("第 3 条：失败的 accept 没有往集合里加任何东西",
+		      epoll_wait(p.epfd, &ev, 1, 0) == 0);
 	}
 
 	pair_drop(&p);
+
+	/* --- 第 3 条：EMFILE —— 描述符耗尽的原因必须保留 ---
+	 *
+	 * 把人造的描述符占满之后，accept 以 EMFILE 失败。旧代码把 -1 继续交给
+	 * set_nonblock 与 epoll_add，errno 被后一步改成 EBADF，调用方分不出
+	 * "描述符用完了"和"fd 无效"。这里同时断言：失败后集合里没有多出项，
+	 * 释放一个描述符后同一个监听 fd 立刻能接。 */
+	{
+		struct rlimit orig = {0, 0};
+		struct rlimit low;
+		int opened[512];
+		int nopen = 0;
+		int lfd = -1;
+		int epfd = -1;
+		int cfd = -1;
+		int sfd = -1;
+		int port = 0;
+		int got_orig;
+		int set_ok;
+		int i;
+
+		got_orig = (getrlimit(RLIMIT_NOFILE, &orig) == 0);
+		check("读 RLIMIT_NOFILE 成功", got_orig);
+		low = orig;
+		if (got_orig && low.rlim_cur > 64) low.rlim_cur = 64;
+		set_ok = got_orig && (setrlimit(RLIMIT_NOFILE, &low) == 0);
+		check("把 RLIMIT_NOFILE 软限压到 64", set_ok);
+
+		rc = make_listener(&lfd, &port);
+		check("EMFILE 用例：监听 fd 建立", rc == 0);
+		if (rc == 0) {
+			epfd = tcp_server_epoll_create();
+			cfd = connect_loopback(port);
+			check("EMFILE 用例：客户端 connect 成功（连接挂在 backlog 里）",
+			      epfd >= 0 && cfd >= 0);
+
+			/* 占满进程的描述符表：open 一直成功直到返回 EMFILE。 */
+			while (nopen < (int)(sizeof(opened) / sizeof(opened[0]))) {
+				int fd = open("/dev/null", O_RDONLY);
+				if (fd < 0) break;
+				opened[nopen++] = fd;
+			}
+			check("描述符被占满（open 最终以 EMFILE 失败）",
+			      nopen > 0 && nopen < (int)(sizeof(opened) / sizeof(opened[0])));
+
+			errno = 0;
+			rc = tcp_server_accept(lfd, epfd);
+			check("第 3 条：描述符耗尽时 accept 返回 -1", rc == -1);
+			check("第 3 条：其 errno 是 EMFILE（未被后续步骤覆盖）",
+			      errno == EMFILE);
+			check("第 3 条：EMFILE 之后集合里没有多出东西",
+			      epoll_wait(epfd, &ev, 1, 0) == 0);
+
+			/* 腾出一个描述符，同一个监听 fd 与同一个排队的连接应该能接。 */
+			if (nopen > 0) {
+				(void)close(opened[--nopen]);
+			}
+			errno = 0;
+			sfd = tcp_server_accept(lfd, epfd);
+			check("第 3 条：腾出一个描述符后 accept 成功", sfd >= 0);
+			if (sfd >= 0) {
+				memset(buf, 'Q', 1);
+				(void)write_all(cfd, buf, 1);
+				check("第 3 条：恢复后的连接已注册进集合（epoll_wait 报可读）",
+				      epoll_wait(epfd, &ev, 1, 100) == 1 &&
+				      ev.data.fd == sfd);
+				(void)tcp_server_close(sfd, epfd);
+			}
+		}
+
+		for (i = 0; i < nopen; i++) (void)close(opened[i]);
+		if (cfd >= 0) (void)close(cfd);
+		if (lfd >= 0) (void)close(lfd);
+		if (epfd >= 0) (void)close(epfd);
+		if (got_orig) (void)setrlimit(RLIMIT_NOFILE, &orig);
+	}
+
+	/* --- 第 4 条：accept 成功但注册失败时，刚接到的 fd 必须被关掉 ---
+	 *
+	 * 传一个无效的 epfd：accept 与 set_nonblock 都会成功，epoll_add 以
+	 * EBADF 失败。库应该关掉新连接、返回 -1 并保留 epoll_ctl 的 errno。
+	 * "关掉了"的观测面是 /proc/self/fd 的计数前后一致（漏一个就 +1）。 */
+	{
+		int lfd = -1;
+		int cfd = -1;
+		int port = 0;
+		int before;
+		int after;
+
+		rc = make_listener(&lfd, &port);
+		check("注册失败用例：监听 fd 建立", rc == 0);
+		if (rc == 0) {
+			cfd = connect_loopback(port);
+			check("注册失败用例：客户端 connect 成功", cfd >= 0);
+			before = open_fd_count();
+			errno = 0;
+			rc = tcp_server_accept(lfd, -1);
+			check("第 4 条：epoll_ctl(ADD) 失败时 accept 返回 -1", rc == -1);
+			check("第 4 条：其 errno 是 epoll_ctl 的 EBADF", errno == EBADF);
+			after = open_fd_count();
+			check("第 4 条：失败的连接 fd 已关闭（fd 计数不变）",
+			      before >= 0 && before == after);
+		}
+		if (cfd >= 0) (void)close(cfd);
+		if (lfd >= 0) (void)close(lfd);
+	}
 
 	(void)alarm(0);
 	(void)printf("\n检查项 %d，失败 %d\n", total, bad);

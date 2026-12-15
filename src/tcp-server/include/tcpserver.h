@@ -8,6 +8,8 @@
  * 2026-12-14 起，其中四个函数开始承担契约（不再只是包装）：
  * tcp_server_set_nonblock 与 tcp_server_drain 是新增的，tcp_server_accept
  * 多切一次 O_NONBLOCK，tcp_server_read 保持单次语义不动。其余六个仍是包装。
+ * 2026-12-15 起 tcp_server_accept 与 tcp_server_close 的返回值也有了契约
+ * （失败时 errno 表达原因、已做的清理写明），包装只剩四个。
  *
  * 为什么现在才拆：入库时 accept、epoll_ctl、recv、close 全写在 main 的 for 循环体里，
  * 中间没有任何可单独调用的函数，于是"新连接该不该注册""这次读该不该读第二次"
@@ -118,14 +120,18 @@ int tcp_server_epoll_create(void);
 int tcp_server_epoll_add(int epfd, int fd, uint32_t events);
 
 /* 接受一个连接，切成非阻塞，并按 EPOLLIN | EPOLLET 注册进 epfd。
- * 返回**新连接的 fd**。
  *
- * 切非阻塞是 2026-12-14 加进来的：ET 模式下"收到事件后读到 EAGAIN"
- * 这条硬性约束（epoll(7) 的 "Level-triggered and edge-triggered" 一节）
- * 无法在阻塞 fd 上实现——最后那次读会永久阻塞。切失败不报告：
- * accept 本身已经失败时 fd 是 -1，这里返回 -1 之后调用方无法区分
- * "握手失败"和"描述符耗尽"——后者 accept 返回 -1 并置 EMFILE。
- * 第 3 条修的时候这里要变成能表达两种失败。 */
+ * 返回值有三档（2026-12-15 起，第 3、4 条的修法）：
+ *   >= 0  新连接的 fd，已带 O_NONBLOCK，已在 epfd 里按 EPOLLIN | EPOLLET 注册。
+ *   -1    失败，errno 说明是哪一步：
+ *           · accept 自身失败——EMFILE / ENFILE（进程或系统的描述符耗尽）、
+ *             ECONNABORTED（握手中被对端复位）、EINTR（被信号打断）、
+ *             EBADF / EINVAL（监听 fd 无效）。此时没有新 fd，也什么都没注册；
+ *           · accept 成功但 set_nonblock 或 epoll_ctl(ADD) 失败——errno 是
+ *             fcntl 或 epoll_ctl 的原因（EINVAL、ENOMEM、ENOSPC、EBADF...）。
+ *             此时库已经把刚 accept 到的 fd 关掉，不会漏描述符、也不会留下
+ *             "没注册的连接"。调用方在 EMFILE / ENFILE 上应该退避而不是立刻
+ *             重试：监听 fd 仍处于可读状态，马上重试会 100% 占满 CPU。 */
 int tcp_server_accept(int listen_fd, int epfd);
 
 /* 从 fd 读一次，最多 cap 字节，返回 recv 的原值：>0 是读到的字节数，
@@ -167,12 +173,18 @@ int tcp_server_drain(int fd, char *buf, size_t cap,
  * fcntl 置好、本函数不改写。 */
 int tcp_server_set_nonblock(int fd);
 
-/* 关掉 fd，再从 epoll 集合里删掉它。返回 epoll_ctl(DEL) 的结果。
+/* 先从 epoll 集合里删掉 fd，再关闭它。
  *
- * 顺序沿用原文：先 close，再 DEL。这个顺序是 README 第 8 节第 5 条——
- * close 已经把这个 fd 从所有 epoll 集合里移除了（epoll(7) 的 Q6），
- * 所以 DEL 必然以 EBADF 失败；而 POSIX close() 之后该 fd 号立即可被复用，
- * 若恰好被下一个 accept 拿到，DEL 删掉的就是新连接。 */
+ * 2026-12-15 起顺序改成 DEL 然后 close（第 5 条的修法）：旧顺序先 close 再
+ * DEL，DEL 打在已关闭的号上必然 EBADF；而且 POSIX close() 之后该 fd 号立即
+ * 可被复用，若下一个 accept 拿到同一个号，DEL 删掉的是新连接的注册。
+ * epoll(7) 的 Q6 说明 close 自己也会把 fd 从集合中移除，所以"只 close"也
+ * 安全；保留显式 DEL 是为了让"从集合移除失败"能被报告出来。
+ *
+ * 返回值：0 = 已从集合删除且已关闭；-1 = 至少一步失败，errno 是失败那一步
+ * 的原因（DEL 的 ENOENT = 这个 fd 本来就没注册过、EBADF = fd 或 epfd 无效；
+ * close 的 EINTR / EIO...）。**DEL 失败时仍然会 close**，不会因为集合操作
+ * 失败就把描述符漏掉。 */
 int tcp_server_close(int fd, int epfd);
 
 #endif /* TCPSERVER_H */

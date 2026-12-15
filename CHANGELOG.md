@@ -12,6 +12,43 @@
 
 ---
 
+## 2026-12-15
+
+### tcp-server（第二阶段第 11 天，窗口第 3 天：失败通道与关闭次序）
+
+- 修第 3、4、5 条（一组，三条都是"出错路径没有人看"）。入口仍十个，变的是
+  `tcp_server_accept` 与 `tcp_server_close` 的返回值契约。
+  - 第 3 条：`tcp_server_accept` 在 `accept` 返回 -1 时立刻返回 -1，errno 原样
+    保留（`EMFILE` / `ENFILE` / `ECONNABORTED` / `EINTR` / `EBADF`），不再拿 -1
+    去走 `set_nonblock` / `epoll_add`（旧路径把 errno 覆盖成 `EBADF`）。驱动按
+    errno 分支：`EMFILE` / `ENFILE` 用 `nanosleep` 退避 50 毫秒（监听 fd 仍可读，
+    不睡会 100% 占满 CPU），其余原因下一个事件再说。`main.o` 因此单独带
+    `-D_POSIX_C_SOURCE=200809L`，库仍零宏。
+  - 第 4 条：三处 `epoll_ctl` 返回值全部检查。`accept` 里 `set_nonblock` 或
+    `epoll_add` 失败都 `close(clientfd)`、保留 errno 后返回 -1（不漏描述符、
+    不留"未被注册的连接"）；驱动的监听 fd `ADD` 失败 `perror` 并以退出码 4
+    退出；`tcp_server_close` 检查 DEL 的返回值，DEL 失败（如 `ENOENT`）仍 close，
+    返回 -1 且 errno 是失败那一步的原因。
+  - 第 5 条：`tcp_server_close` 改成先 `epoll_ctl(DEL)` 再 `close`，返回 0 表示
+    两步都成功；旧顺序下 DEL 打在已关闭的号上必然 `EBADF`，且 `close` 之后
+    号可被复用，DEL 可能删掉新连接的注册。
+- 用例：`test_api` 36 → **44**（`ADD` 到无效 epfd → `EBADF`；`accept(-1)` →
+  `EBADF`；未注册 socket 调 `tcp_server_close` → -1 / `ENOENT` 且 fd 仍被关闭），
+  `test_loop` 68 → **83**（`RLIMIT_NOFILE` 压到 64 并占满描述符表 → `accept` 返回
+  -1 且 errno 是 `EMFILE`、集合不变、释放一个 fd 后同一监听 fd 立刻接上；
+  传无效 epfd 让 `epoll_add` 失败 → 返回 -1 / `EBADF`、`/proc/self/fd` 计数不变；
+  close 用例改写为返回 0、fd 失效、集合空）。`make test` 104 → **127** 项。
+- 验证：默认/加严（十二个 `-W`）各 0 警告；127 + 5 项全过；`make sanitize`
+  0 报告；`nm -g` 仍十个 `T`、`nm -u` 仍无 `printf`；整仓 `SKIP=mysql-client`
+  test 437 → **460**、check 77 不变、sanitize 0 报告、bench 正常；变异五处：
+  accept 不提前返回 1 项（只在 EMFILE 用例上暴露）、忽略 ADD 返回值 8 项、
+  恢复先 close 再 DEL 2 项、忽略 DEL 失败 1 项、注册失败不关 fd 1 项。
+- 文档：模块 README 接口表、失败契约、构建/测试节、实现记录 12-15 节、
+  第 3/4/5 条标"已修"与验证方式、待办勾掉；根 README 的 tcp-server 行与目录树
+  同步（5 → 8 条已修）。
+
+---
+
 ## 2026-12-14
 
 ### tcp-server（第二阶段第 10 天，窗口第 2 天：一次读到空）
