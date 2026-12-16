@@ -16,10 +16,17 @@
  *     再试（监听 fd 仍就绪，不睡会 100% 占满 CPU），其它原因直接下一轮；
  *   - tcp_server_close 失败（DEL 或 close）时打印原因。
  *
+ * 2026-12-16 改的是两个"把错误状态当正常状态"的地方（第 8、9 条）：
+ *   - epoll_wait 返回 -1 时按 errno 分支：EINTR 重试（被信号打断不是错误），
+ *     其余（EBADF / EINVAL / EFAULT）打印原因并以退出码 5 退出——旧写法
+ *     无条件 continue，这类错误立刻再次返回 -1，循环变成纯空转忙等；
+ *   - 读 events[i].events：EPOLLERR / EPOLLHUP 不受注册掩码影响（epoll(7)
+ *     明文规定总会被报告），出现时强制关闭这条连接，不再只靠 recv 返回
+ *     0/-1 这条间接路径。RST 实测掩码是 EPOLLIN | EPOLLERR | EPOLLHUP，
+ *     且复位前到达的字节仍可读，所以先 drain 交付剩余字节再关闭。
+ *
  * 仍在的缺陷：
- *   - printf 还在读路径上（第 18 条），每段一次；
- *   - epoll_wait 返回 -1 无条件 continue，不看 errno（第 8 条）；
- *   - 从不读 events[i].events，只按 data.fd 分支（第 9 条）。
+ *   - printf 还在读路径上（第 18 条），每段一次。
  *
  * 不参与构建的 pthread 分支（第 19~21 条）保持入库时的样子，包括其中那行
  * printf("%s")——它不参与构建，改它没有观测面，反而会让那段"原文痕迹"失真。
@@ -141,7 +148,16 @@ int main(int argc, char *argv[]) {
 	while (1) {
 
 		int nready = epoll_wait(epfd, events, TCP_SERVER_EPOLL_EVENTS, 5); // -1, 0, 5
-		if (nready == -1) continue;
+		/* 第 8 条：-1 有两种性质完全不同的原因。EINTR 是信号打断
+		 * （signal(7)：重试即可），继续等；其余（EBADF = epfd 失效、
+		 * EINVAL = epfd 不是 epoll 实例、EFAULT = 内核没拷贝成功）
+		 * 是持续性错误，重来一次立刻又返回 -1，循环会变成占满 CPU 的
+		 * 忙等——必须报告并退出。 */
+		if (nready < 0) {
+			if (errno == EINTR) continue;
+			perror("epoll_wait");
+			return 5;
+		}
 
 		int i = 0;
 		for (i = 0;i < nready;i ++) {
@@ -171,23 +187,36 @@ int main(int argc, char *argv[]) {
 			} else {
 
 				int clientfd = events[i].data.fd;
+				uint32_t mask = events[i].events;
+				/* 第 9 条：EPOLLERR / EPOLLHUP 总会被报告（epoll(7) 的
+				 * EPOLLERR 一节：不受 events 掩码影响）。它们是"这条连接
+				 * 已经坏了"的直接信号，旧代码从不读 events 字段，只能等
+				 * recv 返回 0 或 -1 才知道。 */
+				int broken = (mask & (EPOLLERR | EPOLLHUP)) != 0;
 
 				/* 读到缓冲区空为止。buffer 只是库里取数的中转站，容量与
 				 * "这次能收多少字节"无关：65536 字节会被分成 64 段逐段交付
-				 * （第 1、17 条）。不再需要零初始化——按长度输出不依赖 NUL。 */
+				 * （第 1、17 条）。不再需要零初始化——按长度输出不依赖 NUL。
+				 * 对端复位时内核先投递 RST 之前到达的字节、再以 ECONNRESET
+				 * 报错（实测 RST 掩码是 EPOLLIN | EPOLLERR | EPOLLHUP，recv
+				 * 先返回那 5 字节）；所以 broken 时也先 drain 交付，不能把
+				 * 已经收到的字节随复位一起丢掉。 */
 				char buffer[TCP_SERVER_BUFFER_SIZE];
 				size_t got = 0;
 				int rc = tcp_server_drain(clientfd, buffer, sizeof(buffer),
 				                          print_chunk, NULL, &got);
 
-				if (rc == TCP_SERVER_AGAIN) {
+				if (rc == TCP_SERVER_AGAIN && !broken) {
 					/* 读空了，连接还能用：等下一次状态变化（第 6 条）。
 					 * 入库态把这条路径也送进 close，一个非阻塞连接第一次
 					 * 读完就会被自己关掉。 */
 					continue;
 				}
 
-				/* TCP_SERVER_EOF（对端 FIN）或 -1（真错误）：关连接。
+				/* TCP_SERVER_EOF（对端 FIN）、-1（真错误）或掩码里有
+				 * EPOLLERR / EPOLLHUP：关连接（第 9 条）。即便 drain 返回
+				 * AGAIN，只要掩码报告了错误或挂断也必须关闭，不能留下一个
+				 * 收不到后续事件、又占着描述符的连接。
 				 * 第 4、5 条：DEL 与 close 的失败都报告出来。 */
 				if (tcp_server_close(clientfd, epfd) < 0) {
 					perror("tcp_server_close");

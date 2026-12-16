@@ -10,11 +10,13 @@
 `src/main.c` 退化成薄驱动，只链接 `libtcpserver.a`。
 
 当前状态一句话：**收到事件后读到接收缓冲区为空，一次写入 65536 字节全部读出；
-accept 与 close 的失败路径各有契约——errno 保留失败原因、失败的连接不漏描述符、
-先从 epoll 集合删除再 close。**
+`accept` 与 `close` 的失败路径各有契约——errno 保留失败原因、失败的连接不漏描述符、
+先从 epoll 集合删除再 close；驱动按 errno 分支处理 `epoll_wait` 的失败，并从
+`events[i].events` 显式识别 `EPOLLERR` / `EPOLLHUP` 关闭连接（复位前到达的字节
+先经 `drain` 交付）。**
 2026-12-14 实测：同一份客户端（写 65536 个 `X`、沉默 300 毫秒、关）打两版服务端，
 旧实现交付 3072 字节（3 行），新实现交付 65536 字节（64 行、66880 字节输出）。
-已知缺陷 21 条里已修 8 条（第 1、2、3、4、5、6、7、17 条），其余 13 条在「已知局限」。
+已知缺陷 21 条里已修 10 条（第 1、2、3、4、5、6、7、8、9、17 条），其余 11 条在「已知局限」。
 第二阶段按「待办」的顺序逐日推进，时间窗是 2026-12-13 ~ 2026-12-19。
 
 ## 目录结构
@@ -28,7 +30,7 @@ src/tcp-server/
 ├── src/main.c               薄驱动：参数、循环、按长度输出
 └── tests/
     ├── test_api.c           44 项：接口契约 + 监听链路 + 非阻塞标志 + 失败通道（不碰网络）
-    ├── test_loop.c          83 项：回环上的一对真实连接，含 65536 字节验收与 EMFILE
+    ├── test_loop.c          93 项：回环上的一对真实连接，含 65536 字节验收、EMFILE 与 RST 掩码
     └── smoke.sh             5 项：命令行行为（离线）
 ```
 
@@ -168,6 +170,28 @@ backlog 取 5 意味着同时有 6 个连接在握手完成后来不及被 `acce
 在被覆盖之前就已经交付"**，于是"读到哪了"不再需要记住。真正要按连接存状态的是
 空闲回收与限速，那两条还没做。
 
+**`epoll_wait` 的 -1 与 `EPOLLERR` / `EPOLLHUP`。** 这两个缺陷（第 8、9 条）都在
+驱动里，但依据在 `epoll(7)` 的接口契约：
+
+- `epoll_wait` 返回 -1 并置 `errno`。`EINTR` 的定义是"被信号打断，调用方重试即可"
+  （`signal(7)`），重试不会丢失任何状态；其余原因（`EBADF` = epfd 不是有效的
+  epoll 实例、`EINVAL` = epfd 无效或 `maxevents <= 0`、`EFAULT` = 事件数组地址
+  不可写）是持续性错误——**立刻重试会以同样的原因再返回 -1**，旧代码无条件
+  `continue`，循环因此变成纯空转：CPU 占满、不服务任何连接、也不报告原因。
+  现在 `EINTR` 才 `continue`，其余 `perror("epoll_wait")` 后以退出码 5 退出。
+- `EPOLLERR` / `EPOLLHUP` 是"这个 fd 上出错 / 对端已挂断"的事件位，
+  `epoll(7)` 的 `EPOLLERR` 一节明文规定它们**不受注册 `events` 掩码影响、只要
+  发生就一定报告**。因此即使只按 `EPOLLIN | EPOLLET` 注册，对端复位时
+  `events[i].events` 里也会出现它们。驱动旧代码从不读 `events` 字段，只按
+  `data.fd` 分支，容错完全依赖"随后 `recv` 会返回 0 或 -1"这条间接路径——
+  行为碰巧对，依据却是另一条机制。现在直接检查
+  `(mask & (EPOLLERR | EPOLLHUP)) != 0`：即便 `drain` 返回 `TCP_SERVER_AGAIN`
+  也会关闭连接。**关闭之前仍然先 `drain`**：实测对端发 5 字节后 `SO_LINGER(1,0)`
+  关闭（发 RST）时，内核报告的掩码是 `EPOLLIN | EPOLLERR | EPOLLHUP`，且这 5
+  字节先由 `recv` 返回、随后才返回 -1 / `ECONNRESET`；若一见 `ERR|HUP` 就
+  `close`，这 5 字节会随连接一起丢掉。这个顺序是 2026-12-16 由变异 m2（直接
+  `close` 不 `drain`）验证的：服务端输出里少了 `Recv: hello, 5 byte(s)` 这一行。
+
 **库不写 stdout。** 与 dns-client 2026-11-29 同一条规矩：库只返回事实
 （读到了多少字节），怎么打印由调用方决定。拆库时那行 `printf` 从读路径
 搬到了 `src/main.c`，`nm -u bin/libtcpserver.a` 里因此没有 `printf`。
@@ -201,8 +225,10 @@ make clean
 
 唯一的参数是监听端口，绑 `INADDR_ANY`。缺参数时打印 `Param Error` 并
 `return -1`（退出状态 255）。`bind` 失败退出 2，`listen` 失败退出 3，
-监听 fd 的 `epoll_ctl(ADD)` 失败退出 4（2026-12-15 新增，第 4 条）。
-运行中 `accept` 返回 `EMFILE` / `ENFILE` 时驱动睡 50 毫秒再试（第 3 条）。
+监听 fd 的 `epoll_ctl(ADD)` 失败退出 4（2026-12-15 新增，第 4 条），
+`epoll_wait` 以 `EINTR` 以外的原因失败退出 5（2026-12-16 新增，第 8 条，
+stderr 为 `epoll_wait: <strerror>`）。运行中 `accept` 返回 `EMFILE` / `ENFILE`
+时驱动睡 50 毫秒再试（第 3 条）。
 
 **这里没有 feature test macro，是实测的结果而不是照搬。** gcc 11.4.0 /
 glibc 2.35 上三种组合都是零警告：不给任何宏、只给 `-D_POSIX_C_SOURCE=200809L`、
@@ -237,9 +263,9 @@ glibc 2.35 上三种组合都是零警告：不给任何宏、只给 `-D_POSIX_C
 |---|---|
 | 默认构建 | 0 条警告（`-std=c11 -Wall -Wextra -Wconversion -O2 -g`） |
 | 加严构建 | 0 条警告（再叠加 `-Wpedantic -Wcast-qual -Wundef -Wvla -Wformat=2 -Wshadow -Wstrict-prototypes -Wmissing-prototypes -Wsign-conversion`，合计十二个 `-W`） |
-| `make test` | **127 项**（`test_api` 44 + `test_loop` 83），0 失败 |
+| `make test` | **137 项**（`test_api` 44 + `test_loop` 93），0 失败 |
 | `make check` | 5 项，0 失败 |
-| `make sanitize` | 0 条警告，127 + 5 项全过，无 ASan/UBSan 报告 |
+| `make sanitize` | 0 条警告，137 + 5 项全过，无 ASan/UBSan 报告 |
 | `nm -g --defined-only libtcpserver.a` | 恰好十个 `T`：与头文件一一对应 |
 | 驱动链接行 | 只有 `main.o libtcpserver.a`，没有模块源码 |
 | `nm -u libtcpserver.a` | 没有 `printf`（库不碰 stdout） |
@@ -248,6 +274,8 @@ glibc 2.35 上三种组合都是零警告：不给任何宏、只给 `-D_POSIX_C
 | `drain` 的段数 | 65536 字节 → 64 段，每段都是满的 1024（实测两次：4096 → 4 段） |
 | 变异检验（2026-12-14） | 四处退化分别命中 4 / 12 / 1 / 1 项（见下） |
 | 变异检验（2026-12-15） | 五处退化分别命中 1 / 8 / 2 / 1 / 1 项（见「实现记录 12-15」） |
+| RST 掩码（2026-12-16） | 对端写 5 字节后 `SO_LINGER(1,0)` 关闭：`epoll_wait` 掩码 `0x19` = `EPOLLIN \| EPOLLERR \| EPOLLHUP`，`drain` 先交付 5 字节再返回 -1 / `ECONNRESET` |
+| 驱动 e2e（2026-12-16） | RST 后服务端输出 `hello` 与下一连接的 `after-rst`、fd 数 5 → 5、进程存活；`epoll_wait` 首次 `EINTR` 重试后正常服务；首次 `EBADF` 退出 5 且 stderr `epoll_wait: Bad file descriptor` |
 | 空转计数 | 2 秒内 `epoll_wait` 391 次（≈195/秒，2026-11-25 测，超时仍是 5 毫秒） |
 | 端口被占 | 第二个实例 `bind` 失败，stderr `bind: Address already in use`，退出码 2 |
 
@@ -263,7 +291,7 @@ glibc 2.35 上三种组合都是零警告：不给任何宏、只给 `-D_POSIX_C
 直接返回 -1 且 errno 是 `EBADF`、对未注册 socket 调 `tcp_server_close` 时 DEL 的
 `ENOENT` 被报告而 fd 仍被关闭。
 
-`test_loop` 的 83 项覆盖：`tcp_server_read` 的单次语义（一次给 1024、剩 3072、
+`test_loop` 的 93 项覆盖：`tcp_server_read` 的单次语义（一次给 1024、剩 3072、
 第三次 -1/`EAGAIN`）、`tcp_server_drain` 的三种出口（`AGAIN` / `EOF` / `-1`
 配 `EINVAL`）、`cap = 0` 被挡住、`sink = NULL` 时仍累计字节数、**65536 字节一次
 读完且沉默期内无残留**、`accept` 返回的 fd 已带 `O_NONBLOCK`、LT 与 ET 的三次 /
@@ -275,7 +303,12 @@ glibc 2.35 上三种组合都是零警告：不给任何宏、只给 `-D_POSIX_C
 **注册失败回收**（传无效 epfd 让 `epoll_ctl(ADD)` 以 `EBADF` 失败 → `accept`
 返回 -1 并保留 `EBADF`，`/proc/self/fd` 的计数前后相同，即刚 accept 到的 fd
 已被关闭）。它不需要 fork：两端在同一个进程里，`connect` 在 backlog 里排着，
-`accept` 把它取走，顺序完全确定。
+`accept` 把它取走，顺序完全确定。2026-12-16 加的 10 项是第 9 条的靶子：客户端
+写 5 字节后设 `SO_LINGER{1,0}` 关闭（发 RST）→ `epoll_wait` 报告就绪、掩码同时
+含 `EPOLLERR` 与 `EPOLLHUP`（注册掩码只有 `EPOLLIN | EPOLLET`，这是协议层的
+明文规定而不是巧合）→ `drain` 先把 5 字节交付给 sink，再返回 -1 / `ECONNRESET`。
+驱动依据的正是这个掩码与"先交付后报错"的顺序；驱动层的分支本身在进程外验证，
+见「实现记录 12-16」。
 
 **墙钟上限 20 秒，`SIGALRM` 的处置写在用例里。** 写 65536 字节那一步在"接收方
 完全不读"的坏实现下会阻塞在 `write` 里（客户端 fd 是阻塞的），进程会挂住而不是
@@ -477,6 +510,52 @@ ET 了"，`epoll_wait` 的返回里找不到答案（见第 5 节）；能钉住
 - **m4 / m5 各 1 项**，分别对应"DEL 失败被报告"与"注册失败不漏 fd"这两个
   新断言；没有这两个断言，删掉对应代码其余 126 项全绿。
 
+### 2026-12-16 修第 8、9 条
+
+这两条都在 `src/main.c`（驱动），库 `libtcpserver.a` 一行未改、入口仍十个。
+它们都属于"把错误状态当正常状态"：`epoll_wait` 的 -1 被无条件 `continue`，
+以及从不读 `events[i].events`。改动只涉及驱动的两个分支与一条新的退出码 5。
+
+| 改动 | 原因 |
+|---|---|
+| `epoll_wait` 返回 -1 时按 errno 分支：`EINTR` → `continue`，其余 → `perror("epoll_wait")` 并 `return 5` | 第 8 条。`EINTR` 按 `signal(7)` 是"被打断，重试即可"；`EBADF` / `EINVAL` / `EFAULT` 是持续性错误，立刻重试会一再返回 -1，`continue` 变成占满 CPU 的忙等，也不报告原因 |
+| 读 `uint32_t mask = events[i].events`，`broken = (mask & (EPOLLERR \| EPOLLHUP)) != 0`；`rc == AGAIN && !broken` 才 `continue`，否则 `tcp_server_close` | 第 9 条。EPOLLERR / EPOLLHUP 不受注册掩码影响（`epoll(7)`），是"连接已坏"的直接信号；旧代码只靠 `recv` 返回 0/-1 的间接路径。`broken` 时即使 `drain` 返回 `AGAIN` 也必须关 |
+| `broken` 时仍先 `tcp_server_drain` 再 `close` | 复位前到达的字节还留在接收缓冲里：实测 RST 掩码是 `EPOLLIN \| EPOLLERR \| EPOLLHUP`，`recv` 先返回那 5 字节再返回 -1 / `ECONNRESET`。直接 `close` 会丢掉这 5 字节（变异 m2 的输出少了 `hello` 行） |
+| README 构建节补退出码 5（stderr 文本由 `perror` 给出） | 第 11 条说没有统一出口；这条是第 8 条的落点，退出码必须能查。2 / 3 / 4 / 5 各有原因，仍未收敛成一个统一表，第 11 条保持打开 |
+
+**为什么第 8 条不能"遇到 -1 就退出"，也不能"永远重试"。** 两类原因在返回值上
+完全相同（都是 -1），只有 errno 分得开：`EINTR` 重试后下一次调用能正常阻塞或
+返回事件；`EBADF` 重试多少次都一样失败。旧代码不读 errno，就只能选"一直重试"，
+于是一个永久错误变成 CPU 空转——实测用 `LD_PRELOAD` 桩让第一次 `epoll_wait`
+返回 -1 / `EBADF`，旧驱动在 `timeout 1` 下被杀死（退出码 124），新驱动立刻以 5
+退出并打出 `epoll_wait: Bad file descriptor`。
+
+**为什么第 9 条在旧实现下"行为对、缺陷仍在"。** 用同一份 RST 客户端分别打旧
+驱动（`git show HEAD:src/tcp-server/src/main.c` 编出）与新驱动，两边都输出
+`Recv: hello, 5 byte(s)` 与下一条连接的 `Recv: after-rst, 9 byte(s)`，fd 数都
+回到 5——因为 `recv` 在任何时刻读到复位都会先给数据、再给 -1，旧代码靠"`drain`
+返回 -1 就 `close`"也走到了同一个结果。这条修复没有让任何输出变化，**它的价值
+是把"靠 recv 间接发现"换成"直接消费 epoll 报告的事件位"**；可断言的观测面在
+`test_loop`（内核报告了 `EPOLLERR | EPOLLHUP`）与变异 m2（不先 `drain` 就
+`close` 会丢 `hello` 字节）。这也是为什么不能把 m2 当成"修了第 9 条的证据"——
+m2 证明的是"关闭前必须先交付"这个顺序，不是"分支存在"。
+
+**验证（进程级，WSL2 Ubuntu 22.04 / Linux 6.18 / gcc 11.4.0）：**
+
+| 场景 | 做法 | 结果 |
+|---|---|---|
+| RST 的正常路径 | 客户端写 `hello`（5 字节）后 `SO_LINGER{1,0}` 关闭；150 ms 后再建一条连接写 `after-rst` 并 FIN | 服务端输出两行 `Recv: hello, 5 byte(s)` / `Recv: after-rst, 9 byte(s)`，fd 数 5 → 5，进程存活 |
+| 第 8 条 EINTR | `LD_PRELOAD` 桩让第一次 `epoll_wait` 返回 -1 / `EINTR`（4） | 驱动 `continue` 重试，进程存活并照常服务两条连接，stderr 为空 |
+| 第 8 条 EBADF | 同一个桩让第一次返回 -1 / `EBADF`（9） | 退出码 5，stderr `epoll_wait: Bad file descriptor`，stdout 空 |
+| 旧驱动对照 | HEAD 的 `main.c` 链同一个库 | RST 场景输出与新版相同（第 9 条结构缺陷的行为证据） |
+| 变异 m1 | 恢复 `if (nready == -1) continue;` | `EBADF` 桩下 `timeout 1` → 退出码 124（忙等被到点杀死）vs 5 |
+| 变异 m2 | `broken` 时直接 `tcp_server_close`，不 `drain` | 输出只有 `Recv: after-rst, 9 byte(s)`，`hello` 行丢失 |
+
+**用例与变异计数：** `test_api` 44 项不变；`test_loop` 83 → **93**（新增 10 项
+RST 掩码与交付顺序，见第 5 节）；`make test` 127 → **137**。变异共两处，都是
+进程级观测（m1：退出码 124 vs 5；m2：stdout 少一行），不产生 `make test` 的 FAIL
+项——因为两条改动都在驱动，库用例碰不到驱动分支。
+
 ## 已知局限
 
 按"触发了会怎样"分组：第一组丢数据或让连接失控，第二组把错误状态当成正常状态，
@@ -568,21 +647,36 @@ ET 了"，`epoll_wait` 的返回里找不到答案（见第 5 节）；能钉住
    （`EINTR`）时 `continue` 是对的；但 `EBADF`（epfd 被关）、`EINVAL`（`EPOLL_SIZE`
    非法）这类错误会让循环变成纯空转的忙等——`epoll_wait` 立即返回 -1，`continue`
    立即再调，CPU 占满。位置：`src/main.c`。
+   **已修（2026-12-16）**：`nready < 0` 时只有 `EINTR` 才 `continue`（`signal(7)`：
+   被打断，重试即可）；其余 `perror("epoll_wait")` 后以退出码 5 退出。依据：
+   `epoll(7)` / `epoll_wait(2)`——`EBADF` / `EINVAL` / `EFAULT` 是持续性错误，
+   重试必定再次返回 -1。验证：`LD_PRELOAD` 桩让第一次 `epoll_wait` 返回 -1 /
+   `EBADF` → 旧驱动被 `timeout` 杀（124），新驱动退出 5 且 stderr 为
+   `epoll_wait: Bad file descriptor`；桩返回 `EINTR` → 进程存活并照常服务连接。
 9. **没有注册 `EPOLLERR` / `EPOLLHUP`，也没有主动处理它们。** `epoll(7)` 规定这两个
    事件总是会被报告，不受 `events` 掩码影响，所以它们在 `events[i].events` 里会
    出现——但代码从不读 `events[i].events`，只看 `data.fd`。现在的容错完全依赖
    "`recv` 会返回 0 或 -1"这条间接路径，行为能对，但依据是别的机制。位置：
    `src/main.c`（2026-12-13 以后 `test_loop` 能读出这个掩码，但驱动仍然不看）。
+   **已修（2026-12-16）**：驱动读 `events[i].events`，`(mask & (EPOLLERR | EPOLLHUP)) != 0`
+   时即使 `drain` 返回 `TCP_SERVER_AGAIN` 也关闭连接；关闭之前仍先 `drain`，
+   因为 RST 时内核先交付复位前到达的字节、再报 `ECONNRESET`（实测掩码
+   `EPOLLIN | EPOLLERR | EPOLLHUP`，5 字节先到账）。验证：`test_loop` 加 10 项
+   断言掩码含 `EPOLLERR` 与 `EPOLLHUP` 且 `drain` 先交付 5 字节再 -1 / `ECONNRESET`；
+   进程级 RST e2e 输出 `hello` 与下一连接的数据、fd 数回到 5；变异 m2（`broken`
+   时直接 `close` 不 `drain`）使输出丢掉 `hello` 行。旧实现在同一 RST 场景下输出
+   相同——这条缺陷的价值是替换间接依据，行为观测面在掩码与交付顺序。
 10. **`socket()` 的返回值不检查。** 失败返回 -1（POSIX `<sys/socket.h>`，并置
     `errno`），代码拿 -1 去 `bind`，`bind` 返回 `EBADF`，`perror("bind")` 打出
     `bind: Bad file descriptor`，退出码 2。于是"描述符耗尽"被伪装成"绑定失败"，
     而退出码 2 在调用方看来是端口问题。位置：`src/main.c` 第一处调用
     （`tcp_server_socket` 只把 -1 交出来，不拦；`test_api` 里那条
     `bind(-1) → EBADF` 是它的机械证据）。
-11. **`listen` 失败与 `bind` 失败用不同的退出码（3 与 2），但没有文档也没有统一的
-    错误出口。** 三个失败点各写各的，库这一层只给"系统调用的原值"，
-    调用方仍然只能看 stderr 的文本。位置：`src/main.c`；收敛要跟第 3、4、10 条
-    一并设计。
+11. **`listen` 失败与 `bind` 失败用不同的退出码（3 与 2），但没有统一的错误出口。**
+    四个失败点各写各的（2 / 3 / 4 / 5，其中 5 是 2026-12-16 第 8 条新增的
+    `epoll_wait` 失败），README「构建」节有表可查，库这一层只给"系统调用的原值"，
+    调用方仍然只能看 stderr 的文本与各点自己的退出码。位置：`src/main.c`；
+    收敛没有优先级，仍待做。
 
 **容量与协议覆盖面**
 
@@ -654,7 +748,8 @@ ET 了"，`epoll_wait` 的返回里找不到答案（见第 5 节）；能钉住
       调换 `DEL` 与 `close` 的顺序（2026-12-15）
 - [x] 修第 7 条：`recv` 之后按返回长度补 NUL，或者用 `%.*s` / `fwrite` 按长度输出
       （2026-12-14，选了 `fwrite`——`%.*s` 会把数据里的 0 字节当成结尾而截断）
-- [ ] 修第 8、9 条：`epoll_wait` 按 `errno` 分支；显式处理 `EPOLLERR` / `EPOLLHUP`
+- [x] 修第 8、9 条：`epoll_wait` 按 `errno` 分支；显式处理 `EPOLLERR` / `EPOLLHUP`
+      （2026-12-16；驱动层，`test_loop` 加 RST 掩码 10 项，进程级 e2e 见实现记录）
 - [ ] 修第 10、11、14 条：`socket` 检查、错误码收敛、端口范围校验（1..65535）
 - [ ] 修第 13 条：超时改 -1，或将超时与"下一个空闲连接到期时间"绑定
 - [ ] 加 `SO_REUSEADDR`，并加上空闲连接回收（两条一起做，第 15 条才会被真正触发）

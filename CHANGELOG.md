@@ -12,6 +12,54 @@
 
 ---
 
+## 2026-12-16
+
+### tcp-server（第二阶段第 12 天，窗口第 4 天：epoll_wait 错误分支与 EPOLLERR/EPOLLHUP）
+
+- 修第 8、9 条（一组，`src/main.c` 驱动层，库 `libtcpserver.a` 一行未改、
+  入口仍十个）。
+  - 第 8 条：`epoll_wait` 返回 -1 时按 `errno` 分支——`EINTR` 才 `continue`
+    （`signal(7)`：被信号打断，重试即可）；其余 `perror("epoll_wait")` 后
+    `return 5`。旧写法无条件 `continue`，`EBADF` / `EINVAL` / `EFAULT` 会让
+    `epoll_wait` 立即再返回 -1，循环变成占满 CPU 的忙等。README「构建」节
+    补退出码 5（stderr 为 `epoll_wait: <strerror>`）。
+  - 第 9 条：读 `uint32_t mask = events[i].events`，
+    `broken = (mask & (EPOLLERR | EPOLLHUP)) != 0`；
+    `rc == TCP_SERVER_AGAIN && !broken` 才 `continue`，否则关闭连接。
+    `EPOLLERR` / `EPOLLHUP` 不受注册掩码影响（`epoll(7)`），旧代码只靠
+    `recv` 返回 0/-1 的间接路径发现连接已坏。
+  - 关闭前仍先 `tcp_server_drain`：实测对端写 5 字节后 `SO_LINGER{1,0}` 关闭
+    （RST）时，`epoll_wait` 掩码是 `0x19` = `EPOLLIN | EPOLLERR | EPOLLHUP`，
+    且 5 字节先由 `recv` 交付、随后才返回 -1 / `ECONNRESET`；直接 `close`
+    会把这 5 字节丢掉（变异 m2 的输出少了 `hello` 行）。
+- 用例：`test_api` 44 项不变；`test_loop` 83 → **93**（新增 10 项：RST 之后
+  `epoll_wait` 报告就绪、`data.fd` 正确、掩码含 `EPOLLERR` 与 `EPOLLHUP`、
+  `drain` 先交付 5 字节且 sink 计数一致、随后返回 -1 / `ECONNRESET`）。
+  `make test` 127 → **137** 项。
+- 进程级验证（WSL2 Ubuntu 22.04 / Linux 6.18 / gcc 11.4.0；`LD_PRELOAD` 桩让
+  第一次 `epoll_wait` 返回指定 errno）：
+  - RST 正常路径：客户端写 `hello` 后 RST，150 ms 后再连一条写 `after-rst` 并 FIN
+    → 服务端输出两行 `Recv: hello, 5 byte(s)` / `Recv: after-rst, 9 byte(s)`，
+    fd 数 5 → 5，进程存活。
+  - 第 8 条 `EINTR`：桩返回 -1 / 4 → 驱动重试，存活并照常服务两条连接，stderr 空。
+  - 第 8 条 `EBADF`：桩返回 -1 / 9 → 退出码 5，stderr
+    `epoll_wait: Bad file descriptor`，stdout 空。
+  - 旧驱动对照（HEAD `main.c` 链同一库）：RST 输出与新版相同——第 9 条旧实现
+    行为本就靠 `recv` 碰巧对，本次改动是把依据换成直接读事件位。
+  - 变异 m1（恢复 `if (nready == -1) continue;`）：`EBADF` 桩下 `timeout 1`
+    退出 124（忙等被到点杀死）vs 正常退出 5；变异 m2（`broken` 时直接 close
+    不 drain）：输出只剩 `Recv: after-rst, 9 byte(s)`。
+- 验证：默认/加严（十二个 `-W`）各 0 警告；137 + 5 项全过；`make sanitize`
+  0 报告；`nm -g` 仍十个 `T`、`nm -u` 仍无 `printf`；整仓 `SKIP=mysql-client`
+  HEAD 460 → 工作区 **470**（+10，等于 tcp-server 127 → 137）、check 77 不变、
+  sanitize 0 报告、bench 正常、整仓加严构建 0 警告。
+- 文档：模块 README 摘要/目录/设计要点（`epoll_wait` 的 -1 与
+  `EPOLLERR`/`EPOLLHUP`）/构建退出码/测试节/实现记录 12-16 节/第 8、9 条标
+  "已修"与验证方式/待办勾掉、第 11 条改写为四个退出码；根 README 的
+  tcp-server 行与目录树（8 → 10 条已修）。
+
+---
+
 ## 2026-12-15
 
 ### tcp-server（第二阶段第 11 天，窗口第 3 天：失败通道与关闭次序）

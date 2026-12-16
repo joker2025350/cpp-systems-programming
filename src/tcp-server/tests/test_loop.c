@@ -27,6 +27,13 @@
  *     并保留 epoll_ctl 的 EBADF，且刚 accept 到的 fd 已被关闭（/proc/self/fd
  *     计数不变）。
  *
+ * 2026-12-16 修第 8、9 条后加的是"内核怎么报告对端复位"这一半：客户端
+ * 写 5 字节后设 SO_LINGER{1,0} 关闭（发 RST），epoll_wait 报的就绪掩码里
+ * 同时有 EPOLLERR 与 EPOLLHUP；tcp_server_drain 先交付那 5 字节、再以
+ * ECONNRESET 返回 -1。驱动拿这个掩码决定关闭哪条连接，所以掩码与"先交付
+ * 后报错"的顺序都是驱动的依据。第 8 条的驱动分支（epoll_wait 的 -1 按
+ * errno 分 EINTR / 其它）不在库里，进程级的验证见 README 实现记录。
+ *
  * 仍然钉"当前行为、修掉对应缺陷时要改写"的项（都标了条号）：
  *   - ET 的报数语义（LT 每次报、ET 报一次）：这是内核的行为，不是缺陷，
  *     留着是因为它是第 1 条机理的证据；
@@ -718,6 +725,56 @@ int main(void) {
 		if (cfd >= 0) (void)close(cfd);
 		if (lfd >= 0) (void)close(lfd);
 	}
+
+	/* --- 第 9 条：对端复位（RST）时内核报告的掩码 ---
+	 *
+	 * epoll(7) 规定 EPOLLERR / EPOLLHUP 不受注册掩码影响、总会被报告。
+	 * 实测一次 RST 之后掩码是 EPOLLIN | EPOLLERR | EPOLLHUP，而且 RST
+	 * 之前已经到达的 5 字节仍然先由 recv 交付，随后才返回 -1 /
+	 * ECONNRESET。驱动依据正是这两件事：识别掩码里的 ERR/HUP 关连接，
+	 * 同时不能直接丢弃已经到达的字节。 */
+	rc = pair_open(&p);
+	check("RST 用例：连接建立", rc == 0);
+	if (rc != 0) {
+		(void)printf("      建连失败在第 %d 步，errno = %d（%s）\n", -rc, errno,
+		             strerror(errno));
+		(void)printf("\n检查项 %d，失败 %d\n", total, bad);
+		return 1;
+	}
+
+	{
+		struct linger lg;
+
+		memset(buf, 'R', 5);
+		check("RST 用例：客户端先写 5 字节成功", write_all(p.cfd, buf, 5) == 0);
+		lg.l_onoff = 1;
+		lg.l_linger = 0;	/* close 时发 RST，而不是正常 FIN */
+		check("RST 用例：设 SO_LINGER{1,0} 成功",
+		      setsockopt(p.cfd, SOL_SOCKET, SO_LINGER, &lg, (socklen_t)sizeof(lg)) == 0);
+		(void)close(p.cfd);
+		p.cfd = -1;
+		sleep_ms(20);
+
+		n = epoll_wait(p.epfd, &ev, 1, 0);
+		check("第 9 条：RST 之后 epoll_wait 报告就绪", n == 1);
+		check("第 9 条：data.fd 是这条连接", n == 1 && ev.data.fd == p.sfd);
+		check("第 9 条：掩码含 EPOLLERR（不受注册掩码影响）",
+		      n == 1 && (ev.events & EPOLLERR) != 0);
+		check("第 9 条：掩码含 EPOLLHUP（不受注册掩码影响）",
+		      n == 1 && (ev.events & EPOLLHUP) != 0);
+
+		stat_reset(&st);
+		got = 0;
+		errno = 0;
+		rc = tcp_server_drain(p.sfd, buf, TCP_SERVER_BUFFER_SIZE,
+		                      count_chunk, &st, &got);
+		check("第 9 条：RST 之前到达的 5 字节仍被交付",
+		      got == 5 && st.bytes == 5 && st.calls == 1);
+		check("第 9 条：随后 drain 返回 -1（真错误）", rc == -1);
+		check("第 9 条：其 errno 是 ECONNRESET", errno == ECONNRESET);
+	}
+
+	pair_drop(&p);
 
 	(void)alarm(0);
 	(void)printf("\n检查项 %d，失败 %d\n", total, bad);
