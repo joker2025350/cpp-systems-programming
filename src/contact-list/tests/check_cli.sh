@@ -194,7 +194,6 @@ for f in a.txt b.txt c.txt; do
 	esac
 done
 
-# c.txt 的电话在旧实现里会被解析成 "phone:344567754"，这里盯住它
 rm -f "$WORK/sample_c.txt"
 "$CLI" -f "$WORK/sample_c.txt" load "$TESTDATA/c.txt" -r >/dev/null 2>&1
 check_eq "c.txt 的电话不带字段标签" "name: king, phone: 344567754" \
@@ -239,7 +238,6 @@ check_eq "收缩后 entries 仍等于 count" "3" "$(stats_of "$WORK/bulk.txt" en
 
 # ---------------------------------------------------------------- 8. 排序
 # 插入顺序故意与字节序不同：carol 先插入，alice 在中间，Zoe 最后插入。
-# 后者同时钉住"大写在小写之前"——按 ASCII 的 0x5A < 0x61，
 # 若实现改成大小写不敏感，这一条会先失败。
 SBOOK=$WORK/sort_book.txt
 "$CLI" -f "$SBOOK" add carol 13800003333 2>/dev/null

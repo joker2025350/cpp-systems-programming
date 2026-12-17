@@ -90,7 +90,6 @@ typedef struct {
  * 便捷读取函数的默认块大小。
  *
  * 这个值是"每次读多少字节"与"占多少栈空间"之间的折中，
- * 实测取舍见 README。调用方若有更合适的值，
  * 请改用 wc_counter_update 自行驱动 I/O，不要修改此宏。
  *
  * 允许在编译命令上用 -DWC_BUFFER_SIZE=n 覆盖，
@@ -107,7 +106,6 @@ typedef struct {
 /*
  * 重置计数器，把状态与三个累计量全部归零。
  * c 为 NULL 时直接返回，不做任何操作。
- * 首次使用 wc_counter 之前必须先调用它。
  */
 void wc_counter_reset(wc_counter *c);
 
@@ -194,7 +192,6 @@ wc_status wc_align_chunk(int fd, off_t from, off_t limit, off_t *out);
  * 切点比建议切点靠后时会出现）。
  * fd < 0、out 为 NULL、from < 0、to < from 返回 WC_ERR_PARAM，
  * 此时 *out 不被修改。
- * 读失败、或者在读到 to 之前就遇到文件末尾（文件在统计期间被截短）
  * 返回 WC_ERR_READ，*out 同样不被修改。后一种情况下 errno 为 0——
  * 没有任何系统调用失败，只是输入比预期短，调用方不能拿 errno 去
  * strerror。

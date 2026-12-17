@@ -1,32 +1,3 @@
-/*
- * main.c —— 并发计数器的命令行驱动
- *
- * 这一层只做三件事：解析参数、产生并发、排版输出。
- * 计数逻辑与同步策略都在 counter 模块里。
- *
- * 两种用法：
- *   基准模式（默认）  不加 -s，纯粹量吞吐
- *   演示模式          -s，每次自增后睡 1 ms，把竞态窗口放到肉眼可见
- *
- * 为什么要分两种：加 sleep 之后总耗时由 sleep 决定，完全掩盖了
- * 六种实现之间的差异，没法当性能数据用；但只有加了 sleep，raw 的
- * 丢更新才会稳定复现（不加的话，10 个线程抢一个缓存行，
- * 大部分自增恰好错开，丢的比例很小且不稳定）。
- *
- * 独立的第二个维度是"谁来产生并发"，用 -p 选择：
- *   线程驱动（默认）  驱动自己 pthread_create 出 threads 个线程，
- *                     每个线程跑一个定长的自增循环。
- *   池驱动（-p）      驱动把工作切成 tasks 个任务提交给 thread-pool
- *                     （../thread-pool 模块），由池里 workers 个工作线程执行，
- *                     每个任务做 batch 次自增。
- *
- * 为什么要这个维度：两种驱动在同一份计数器实现上叠加的额外同步完全不同。
- * 线程驱动除了计数器本身没有任何共享状态，测得的就是"counter_add 的代价"；
- * 池驱动在提交路径上还有一条全局队列与其互斥锁，当任务粒度小到与队列操作
- * 同一量级时，测得的其实是队列而不是计数器。把两种驱动放在一起才能确定
- * 第 6 节那张表的数字在什么粒度下仍然成立——这是基准的适用边界，不是花活。
- */
-
 #include "counter.h"
 #include "threadpool.h"
 
@@ -124,7 +95,6 @@ static void *worker(void *arg) {
  *
  * 任务函数签名由 threadpool 规定（void (*)(void *)），没有返回值，
  * 因此自增失败无法上报。这里不需要上报：counter_add 的唯一失败方式是
- * 传入 NULL 句柄，而句柄来自本轮已经创建成功的计数器。
  */
 static void pool_task(void *arg) {
 	pool_task_arg *a = (pool_task_arg *)arg;
@@ -173,7 +143,6 @@ static int run_round(counter_kind kind, int threads, long long per_thread,
 	}
 
 	/*
-	 * 计时必须从"创建第一个线程之前"开始。
 	 * pthread_create 一返回，新线程就可能已经在自增了；如果把 start
 	 * 放在创建循环之后，创建期间的劳动量就被排除在测量之外，
 	 * 线程越多低估得越厉害。
@@ -210,7 +179,6 @@ static int run_round(counter_kind kind, int threads, long long per_thread,
 /*
  * 池驱动跑一轮：建计数器与线程池、提交 tasks 个任务、等池排空、读最终值。
  *
- * 计时窗口与 run_round 对齐：从"第一个任务提交之前"到"最后一个任务执行完毕"，
  * 包含提交、排队、执行三段的全部时间。提交是单线程串行做的，如果等到提交完
  * 再开始计时，就把生产端的时间从分母里拿掉了，吞吐会被系统性高估。
  *
@@ -257,7 +225,6 @@ static int run_round_pool(counter_kind kind, int workers, size_t queue_cap,
 		/*
 		 * submit_wait 而不是 submit：有界队列，队列满时必须等空位。
 		 * 它返回 FULL 只有一种情况——调用者是工作线程，而这里是主线程，
-		 * 因此任何非 OK 的返回都是真的出了问题，直接中止本轮。
 		 */
 		ts = threadpool_submit_wait(pool, pool_task, &arg);
 		if (ts != TPOOL_OK) {
@@ -280,7 +247,6 @@ static int run_round_pool(counter_kind kind, int workers, size_t queue_cap,
 	*elapsed_ms = now_ms() - start;
 
 	/*
-	 * 读最终值必须在 destroy 之前：destroy 会销毁同步原语，
 	 * 之后再 counter_get 就是访问已释放对象（C11 6.2.4p2：对象生存期已结束）。
 	 * 顺序是先取计数、再取池的统计、最后 destroy 池。
 	 */
@@ -518,7 +484,6 @@ int main(int argc, char *argv[]) {
 
 	/*
 	 * 池的三个计数跨实现、跨轮累加，最后汇总一次。
-	 * 声明放在使用处之前（C11 允许块内混排声明与语句），
 	 * 而不是提到函数开头：它们只在这个循环里有意义。
 	 */
 	unsigned long long pool_submitted    = 0;

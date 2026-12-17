@@ -260,7 +260,6 @@ static void test_multi_thread_exact(void) {
  * 定义本身也要跟着 main 里的调用点一起被 COUNTER_TEST_SKIP_RAW 关掉：
  * 只关调用点的话，TSan 构建下这个 static 函数没有任何引用，
  * GCC 报 -Wunused-function。这条警告是根 Makefile 补上 tsan 目标、
- * CI 第一次跑 make tsan 时暴露出来的——在那之前没人用 TSan 构建过这个模块。
  */
 #ifndef COUNTER_TEST_SKIP_RAW
 static void test_raw_demonstrates_loss(void) {
@@ -394,7 +393,6 @@ static void test_const_get(void) {
  *
  * 这意味着**功能测试抓不到它的实现被写坏**：把自旋上限改成 1、改成 1000、
  * 甚至直接把 trylock 循环删掉退回 mutex，这里所有断言都照样通过。
- * 这一点必须如实写在文档里（README 5.6），能区分不同阈值的只有耗时数据。
  *
  * 这里能断言的只有两件事：
  *   1. 阈值读数与编译期常量一致、且为正——两者脱节时读数是 0，

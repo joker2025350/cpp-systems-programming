@@ -1,36 +1,3 @@
-/*
- * test_response.c —— 应答解析的离线用例（2026-11-28）
- *
- * 输入不是"连一次真实 DNS 服务器"的结果，而是 testdata/ 下十份固定字节文件：
- * 手工按 RFC 1035 §4.1 编码出来的完整应答、截断应答、坏压缩指针。这样断言
- * 的输入是常量，"服务器今天回什么"不再是测试的一部分。
- *
- * 期望值同样是手写的（域名文本、点分地址、记录条数），不是从本程序的输出
- * 抄回来的——抄输出只能证明"改动前后一样"，不能证明"对"。
- *
- * 这批用例是 2026-11-28 那次改动的验收条件：dns_parse_response 从
- * (char *, struct dns_item **) 变成 (const char *, size_t, struct dns_item **)，
- * 全程按收到的字节数核对游标。三条截断/坏指针用例在旧实现上会读越界或
- * 栈溢出——它们不是"顺便加的测试"，是这次改动唯一能证明自己的地方。
- *
- * 运行时会看到夹杂的 "xxx has address ..." 行：库仍在解析里 printf
- * （README 第 8 节第 13 条，尚未搬回驱动）。它不影响下面的计数，
- * 但正是待办里要搬走的东西——这里不掩盖它。
- *
- * 2026-11-29 更新：那两行已经不在了（打印搬回驱动），这份用例的输出因此只剩
- * 断言本身。同一天加进来的还有 TTL 断言——`struct dns_item` 有了 `ttl` 字段，
- * a-simple.bin 里那个 300 秒第一次能被钉住；large-ttl.bin 用的是 604800 秒，
- * 专门用来区分"真的读了 4 字节"与"只读了低 2 字节"（后者会得到 14976）。
- *
- * 2026-12-04 再加两份：ttl-msb-set.bin 的 TTL 是 0x80000000，最高位为 1，
- * RFC 2181 §8 要求整个当作 0；ttl-msb-clear.bin 的 TTL 是 0x7FFFFFFF，
- * 正好是 §8 允许的最大值（2^31 - 1），必须原样保留——它是对照组，用来排除
- * "把所有 TTL 都清成 0"这种假通过。
- *
- * 编译：make test（链接 bin/libdnsclient.a，不重复编译模块源码）
- * 用法：./test_response [testdata 目录]   默认 testdata
- */
-
 #include "dnsclient.h"
 
 #include <stdio.h>
@@ -127,7 +94,7 @@ static size_t load(const char *name, unsigned char *buf, size_t cap) {
 	return n;
 }
 
-/* 跑一份固定应答：先钉住文件字节数（字节数本身就是文档语义，见 README 的
+/*
  * 偏移表），再断言解析返回的条数、第一条的域名、地址与 TTL。
  *
  * want_cnt 为 -1 表示"这份报文该被拒绝"：返回 -1，且 *domains 被置 NULL。
@@ -158,11 +125,11 @@ static void check_case(const char *file, size_t want_size, int want_cnt,
 
 	if (want_cnt > 0) {
 		if (rc == want_cnt && items != NULL) {
-			(void)snprintf(label, sizeof(label), "%s：第 1 条域名", file);
+			(void)snprintf(label, sizeof(label), "%s：域名", file);
 			expect_str(label, items[0].domain, want_domain);
-			(void)snprintf(label, sizeof(label), "%s：第 1 条地址", file);
+			(void)snprintf(label, sizeof(label), "%s：地址", file);
 			expect_str(label, items[0].ip, want_ip);
-			(void)snprintf(label, sizeof(label), "%s：第 1 条 TTL", file);
+			(void)snprintf(label, sizeof(label), "%s：TTL", file);
 			expect_ttl(label, items[0].ttl, want_ttl);
 		}
 	} else {
@@ -231,7 +198,7 @@ int main(int argc, char *argv[]) {
 	check_case("cname-chain.bin", 74, 1, "example.com", "93.184.216.34", 60);
 
 	/* NAME 完整写出（16 字节）而不是 2 字节指针：游标必须按实际消耗推进，
-	 * 旧实现无条件 ptr += 2，在这一份上会从 TTL 中间开始读。 */
+	  */
 	check_case("uncompressed-name.bin", 62, 1, "www.0voice.com", "192.0.2.1", 10);
 
 	/* TTL = 604800（7 天）超过 16 位：只读低 2 字节会得到 14976，

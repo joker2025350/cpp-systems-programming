@@ -1,23 +1,3 @@
-/*
- * test_stream.c —— mc_query_each 的两种用法
- *
- *   test_stream                      正确性：与 mc_query 逐格比对
- *   test_stream mem query '<SQL>'    测量：物化取数的行数 / 校验和 / 峰值内存
- *   test_stream mem each  '<SQL>'    测量：流式取数的同一组指标
- *
- * 为什么测量要分成两个进程：峰值 RSS 是进程级、单调不减的指标
- * （getrusage 的 ru_maxrss），同一个进程里先后跑两种取数方式，
- * 测到的永远是先跑的那个的峰值。
- *
- * 需要一台运行中的 MySQL，连接参数走环境变量，默认连本机 3306 的 root：
- *   MC_HOST=127.0.0.1 MC_PORT=3306 MC_USER=root MC_PASSWORD= \
- *     ./test_stream
- *
- * 正确性部分自建、自删一张表（表名 mc_stream_t），不碰其它数据。
- * 这种"需要服务器才能验"的内容不并进 make test：没有数据库的机器上
- * 它必然全红，那样的测试等于没有（见 test_db.c 顶部的说明）。
- */
-
 #include "mysqlclient.h"
 
 #include <stdio.h>
@@ -523,7 +503,6 @@ static int run_correctness(void) {
 		check_long("别名查询返回 MC_OK", st, MC_OK);
 		check_str("列名取服务器的别名", ns.joined, "a|b|c");
 
-		/* 6d. 没有别名时服务器给的就是表达式原文 */
 		memset(&ns, 0, sizeof ns);
 		st = mc_query_each_ex(conn, "SELECT 1 + 1", capture_cols, names_row,
 		                      &ns, &got);

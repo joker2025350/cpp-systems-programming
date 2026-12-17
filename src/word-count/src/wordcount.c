@@ -26,7 +26,6 @@ enum {
  * 常说的"分隔符 = 空白或标点"是同一件事的另一种说法，但对 ASCII 而言，
  * 字母数字的补集除了空白和标点，还包含控制字符与 0x80 以上的高位字节。
  * 本模块是字节导向的，且运行在 C locale 下，因此高位字节一律算分隔符。
- * 这对 UTF-8 文本的影响见 README 的"已知局限"。
  *
  * 参数类型必须是 unsigned char，这一点不能省：
  * C11 7.4p1 规定，传给 ctype 系列函数的值要么等于 EOF，
@@ -193,7 +192,6 @@ wc_status wc_count_file(const char *path, wc_stat *out) {
  * pread 与 read 一样，在信号处理器返回后可能返回 -1 并把 errno 置为 EINTR，
  * 这不是错误而是"这次没读到"。POSIX 允许实现这么做，调用方必须重试，
  * 否则一次普通的信号就会让统计失败——而失败点与信号到达的时刻有关，
- * 属于最难复现的那一类缺陷。
  */
 static ssize_t wc_pread(int fd, void *buf, size_t size, off_t offset) {
 	for (;;) {

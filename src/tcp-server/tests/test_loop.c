@@ -1,66 +1,3 @@
-/*
- * test_loop.c —— 回环上的一对真实连接（2026-12-13 建立，2026-12-14 扩充）
- *
- * 拆库之后，"accept 之后发生了什么"第一次有观测面：监听 fd 由库建，客户端
- * 在同一个进程里直接 socket + connect，于是两端都在本地，connect 在 backlog
- * 里排着、accept 把它取走，顺序完全确定，不需要 fork，也不出网卡。
- *
- * 2026-12-14 修掉第 1、2、6、7、17 条之后，本文件有三处改写：
- *   - "一次 read 只给 1024"那组仍然成立，但它钉的不再是缺陷，而是
- *     tcp_server_read 的接口语义（单次 recv）。同一批字节另起一对连接用
- *     tcp_server_drain 读一遍，两条并排放在一起才说明"库这一层两个入口，
- *     一条读一次、一条读到底"；
- *   - 那组"用例自己 fcntl 切 O_NONBLOCK"没了：tcp_server_accept 现在会切，
- *     断言改成"accept 返回的 fd 已经带 O_NONBLOCK"，证据从"用例动手"变成
- *     "库动手了"；
- *   - 新增 65536 字节的验收：一次状态变化对应的字节全部读出，段数不设上限。
- *
- * 2026-12-15 修第 3、4、5 条之后的改写：
- *   - 原来那组"close 在 DEL 之前"的断言（返回 -1 / EBADF）改成正面断言：
- *     tcp_server_close 返回 0、fd 已失效、集合里没有这项；另加"DEL 失败
- *     （未注册 fd → ENOENT）时 fd 仍被关闭"在 test_api；
- *   - 新增 accept 的 EMFILE 用例：把 RLIMIT_NOFILE 压低并耗尽描述符，accept
- *     返回 -1 且 errno 是 EMFILE（不是被后续步骤覆盖的 EBADF），释放一个
- *     描述符后同一个监听 fd 立刻能接；这里验证的是"errno 保留了失败原因"，
- *     "退避 50 毫秒"在驱动里，无法离线判定（要起进程并制造 EMFILE）。
- *   - 新增"accept 成功但注册失败"用例：传一个无效 epfd，accept 必须返回 -1
- *     并保留 epoll_ctl 的 EBADF，且刚 accept 到的 fd 已被关闭（/proc/self/fd
- *     计数不变）。
- *
- * 2026-12-16 修第 8、9 条后加的是"内核怎么报告对端复位"这一半：客户端
- * 写 5 字节后设 SO_LINGER{1,0} 关闭（发 RST），epoll_wait 报的就绪掩码里
- * 同时有 EPOLLERR 与 EPOLLHUP；tcp_server_drain 先交付那 5 字节、再以
- * ECONNRESET 返回 -1。驱动拿这个掩码决定关闭哪条连接，所以掩码与"先交付
- * 后报错"的顺序都是驱动的依据。第 8 条的驱动分支（epoll_wait 的 -1 按
- * errno 分 EINTR / 其它）不在库里，进程级的验证见 README 实现记录。
- *
- * 仍然钉"当前行为、修掉对应缺陷时要改写"的项（都标了条号）：
- *   - ET 的报数语义（LT 每次报、ET 报一次）：这是内核的行为，不是缺陷，
- *     留着是因为它是第 1 条机理的证据；
- *   - 监听 fd 关闭后 accept 返回 -1 / EBADF（第 3 条修好后这是期望行为，
- *     不再是"原样下传"的证据，见下面那一组的注释）。
- *
- * 一条被实测推翻的假设，记在这里免得再犯：**epoll_wait 的返回里没有 EPOLLET。**
- * 第一版用例去 epoll_wait 返回的 events.events 里找 EPOLLET 位，实测 FAIL——
- * 内核在返回时就绪位来自该 fd 的 poll 回调（EPOLLIN / EPOLLOUT / EPOLLERR /
- * EPOLLHUP 等），EPOLLET 是注册在 interest list 里的模式位，不随事件返回。
- * 也就是说"注册成 ET 了没有"这件事在 epoll_wait 这一侧**没有观测面**，
- * 只有行为（报几次）有。
- *
- * 不检查：真实驱动的端到端（起进程、发 65536 字节、数输出行数）。那要
- * 拿 stdbuf 抓 stdout 并按行数断言，属于 check 的范畴；当前 check 只跑
- * 与网络无关的命令行行为，理由见 tests/smoke.sh 文件头。
- *
- * 用法：./bin/test_loop
- * 输出：ok / FAIL 逐项，末行"检查项 N，失败 M"；退出码 0 表示全过。
- * 时长：约 0.3 秒（两次 100 毫秒的沉默期）。
- *
- * 墙钟上限 20 秒：写 65536 字节这一步在"接收方完全不读"的坏实现下会阻塞在
- * write 里（客户端 fd 是阻塞的），进程会挂住而不是失败。SIGALRM 的处置写成
- * 打印一行再 _exit(142)——_exit 与 write 都是 POSIX 的异步信号安全函数，
- * printf 不是，处理函数里不能用它。
- */
-
 #include "tcpserver.h"
 
 #include <stdio.h>
@@ -335,7 +272,7 @@ int main(void) {
 
 	/* 100 毫秒的沉默期：让任何还在路上的分段到达并触发它自己那一次。
 	 * 之后还没有新事件，才说明"剩下的数据不会自己叫醒我"是确定的——
-	 * ET 下这就是"必须自己读到空"的理由，也是第 1 条的机理。 */
+	  */
 	sleep_ms(100);
 
 	check("沉默期内 epoll_wait 返回 0", epoll_wait(p.epfd, &ev, 1, 0) == 0);
@@ -407,9 +344,8 @@ int main(void) {
 
 	pair_drop(&p);
 
-	/* --- 65536 字节：一次状态变化对应的字节全部读出（第 1 条的验收） ---
+	/*
 	 *
-	 * 入库态实测是"2 行 × 1024 字节，剩 63488 永久滞留"。这里写同样多，
 	 * 一次 drain 读完，并断言沉默期内不再有事件——两半合起来才说明
 	 * "数据没有留在内核里、也没有新的状态变化可等"。 */
 
@@ -493,7 +429,7 @@ int main(void) {
 
 			check("ET：第一次报告就绪", epoll_wait(e_epfd, &ev, 1, 0) == 1);
 			/* 状态没有再次变化：连接还在，但没有新的就绪跃变，所以不报。
-			 * 这正是"一次事件必须读到空"的成因（第 1 条）。 */
+			  */
 			check("ET：第二次不报告（状态没有再次变化）",
 			      epoll_wait(e_epfd, &ev, 1, 0) == 0);
 		}
@@ -541,7 +477,6 @@ int main(void) {
 
 	pair_drop(&p);
 
-	/* --- accept 返回的 fd 已经是非阻塞的（第 2 条的修法） --- */
 
 	rc = pair_open(&p);
 	check("第六对连接建立", rc == 0);
@@ -563,8 +498,8 @@ int main(void) {
 
 	errno = 0;
 	n = tcp_server_read(p.sfd, buf, TCP_SERVER_BUFFER_SIZE);
-	check("第 6 条：非阻塞无数据时 read 返回 -1", n == -1);
-	check("第 6 条：其 errno 是 EAGAIN（不是 0、不是断开）",
+	check("非阻塞无数据时 read 返回 -1", n == -1);
+	check("其 errno 是 EAGAIN（不是 0、不是断开）",
 	      n == -1 && (errno == EAGAIN || errno == EWOULDBLOCK));
 
 	pair_drop(&p);
@@ -593,15 +528,14 @@ int main(void) {
 		p.sfd = -1;
 
 		errno = 0;
-		check("第 5 条：close 之后这个号确实无效", fcntl(closed_fd, F_GETFD) == -1);
-		check("第 5 条：其 errno 是 EBADF", errno == EBADF);
+		check("close 之后这个号确实无效", fcntl(closed_fd, F_GETFD) == -1);
+		check("其 errno 是 EBADF", errno == EBADF);
 
 		/* 期望的行为不是"close 顺带删掉了"，而是 DEL 成功之后集合里已没有
-		 * 这一项；两项合起来才说明 DEL 真的在 close 之前执行且成功。 */
-		check("第 5 条：集合里不再有这项", epoll_wait(p.epfd, &ev, 1, 0) == 0);
+		  */
+		check("集合里不再有这项", epoll_wait(p.epfd, &ev, 1, 0) == 0);
 	}
 
-	/* --- accept 的失败原样下传（第 3 条修法之后：失败通道契约） --- */
 
 	{
 		int closed_lfd = p.lfd;
@@ -612,15 +546,15 @@ int main(void) {
 		/* 传的是那个**已经关掉的号**，不是 -1：要测的是"accept 在失效的
 		 * 描述符上失败并原样交出来"，不是"传 -1 会怎样"。 */
 		rc = tcp_server_accept(closed_lfd, p.epfd);
-		check("第 3 条：监听 fd 关闭后 accept 返回 -1", rc == -1);
-		check("第 3 条：其 errno 是 EBADF", errno == EBADF);
-		check("第 3 条：失败的 accept 没有往集合里加任何东西",
+		check("监听 fd 关闭后 accept 返回 -1", rc == -1);
+		check("其 errno 是 EBADF", errno == EBADF);
+		check("失败的 accept 没有往集合里加任何东西",
 		      epoll_wait(p.epfd, &ev, 1, 0) == 0);
 	}
 
 	pair_drop(&p);
 
-	/* --- 第 3 条：EMFILE —— 描述符耗尽的原因必须保留 ---
+	/*
 	 *
 	 * 把人造的描述符占满之后，accept 以 EMFILE 失败。旧代码把 -1 继续交给
 	 * set_nonblock 与 epoll_add，errno 被后一步改成 EBADF，调用方分不出
@@ -666,10 +600,10 @@ int main(void) {
 
 			errno = 0;
 			rc = tcp_server_accept(lfd, epfd);
-			check("第 3 条：描述符耗尽时 accept 返回 -1", rc == -1);
-			check("第 3 条：其 errno 是 EMFILE（未被后续步骤覆盖）",
+			check("描述符耗尽时 accept 返回 -1", rc == -1);
+			check("其 errno 是 EMFILE（未被后续步骤覆盖）",
 			      errno == EMFILE);
-			check("第 3 条：EMFILE 之后集合里没有多出东西",
+			check("EMFILE 之后集合里没有多出东西",
 			      epoll_wait(epfd, &ev, 1, 0) == 0);
 
 			/* 腾出一个描述符，同一个监听 fd 与同一个排队的连接应该能接。 */
@@ -678,11 +612,11 @@ int main(void) {
 			}
 			errno = 0;
 			sfd = tcp_server_accept(lfd, epfd);
-			check("第 3 条：腾出一个描述符后 accept 成功", sfd >= 0);
+			check("腾出一个描述符后 accept 成功", sfd >= 0);
 			if (sfd >= 0) {
 				memset(buf, 'Q', 1);
 				(void)write_all(cfd, buf, 1);
-				check("第 3 条：恢复后的连接已注册进集合（epoll_wait 报可读）",
+				check("恢复后的连接已注册进集合（epoll_wait 报可读）",
 				      epoll_wait(epfd, &ev, 1, 100) == 1 &&
 				      ev.data.fd == sfd);
 				(void)tcp_server_close(sfd, epfd);
@@ -696,7 +630,7 @@ int main(void) {
 		if (got_orig) (void)setrlimit(RLIMIT_NOFILE, &orig);
 	}
 
-	/* --- 第 4 条：accept 成功但注册失败时，刚接到的 fd 必须被关掉 ---
+	/*
 	 *
 	 * 传一个无效的 epfd：accept 与 set_nonblock 都会成功，epoll_add 以
 	 * EBADF 失败。库应该关掉新连接、返回 -1 并保留 epoll_ctl 的 errno。
@@ -716,21 +650,19 @@ int main(void) {
 			before = open_fd_count();
 			errno = 0;
 			rc = tcp_server_accept(lfd, -1);
-			check("第 4 条：epoll_ctl(ADD) 失败时 accept 返回 -1", rc == -1);
-			check("第 4 条：其 errno 是 epoll_ctl 的 EBADF", errno == EBADF);
+			check("epoll_ctl(ADD) 失败时 accept 返回 -1", rc == -1);
+			check("其 errno 是 epoll_ctl 的 EBADF", errno == EBADF);
 			after = open_fd_count();
-			check("第 4 条：失败的连接 fd 已关闭（fd 计数不变）",
+			check("失败的连接 fd 已关闭（fd 计数不变）",
 			      before >= 0 && before == after);
 		}
 		if (cfd >= 0) (void)close(cfd);
 		if (lfd >= 0) (void)close(lfd);
 	}
 
-	/* --- 第 9 条：对端复位（RST）时内核报告的掩码 ---
+	/*
 	 *
 	 * epoll(7) 规定 EPOLLERR / EPOLLHUP 不受注册掩码影响、总会被报告。
-	 * 实测一次 RST 之后掩码是 EPOLLIN | EPOLLERR | EPOLLHUP，而且 RST
-	 * 之前已经到达的 5 字节仍然先由 recv 交付，随后才返回 -1 /
 	 * ECONNRESET。驱动依据正是这两件事：识别掩码里的 ERR/HUP 关连接，
 	 * 同时不能直接丢弃已经到达的字节。 */
 	rc = pair_open(&p);
@@ -756,11 +688,11 @@ int main(void) {
 		sleep_ms(20);
 
 		n = epoll_wait(p.epfd, &ev, 1, 0);
-		check("第 9 条：RST 之后 epoll_wait 报告就绪", n == 1);
-		check("第 9 条：data.fd 是这条连接", n == 1 && ev.data.fd == p.sfd);
-		check("第 9 条：掩码含 EPOLLERR（不受注册掩码影响）",
+		check("RST 之后 epoll_wait 报告就绪", n == 1);
+		check("data.fd 是这条连接", n == 1 && ev.data.fd == p.sfd);
+		check("掩码含 EPOLLERR（不受注册掩码影响）",
 		      n == 1 && (ev.events & EPOLLERR) != 0);
-		check("第 9 条：掩码含 EPOLLHUP（不受注册掩码影响）",
+		check("掩码含 EPOLLHUP（不受注册掩码影响）",
 		      n == 1 && (ev.events & EPOLLHUP) != 0);
 
 		stat_reset(&st);
@@ -768,10 +700,10 @@ int main(void) {
 		errno = 0;
 		rc = tcp_server_drain(p.sfd, buf, TCP_SERVER_BUFFER_SIZE,
 		                      count_chunk, &st, &got);
-		check("第 9 条：RST 之前到达的 5 字节仍被交付",
+		check("RST 之前到达的 5 字节仍被交付",
 		      got == 5 && st.bytes == 5 && st.calls == 1);
-		check("第 9 条：随后 drain 返回 -1（真错误）", rc == -1);
-		check("第 9 条：其 errno 是 ECONNRESET", errno == ECONNRESET);
+		check("随后 drain 返回 -1（真错误）", rc == -1);
+		check("其 errno 是 ECONNRESET", errno == ECONNRESET);
 	}
 
 	pair_drop(&p);

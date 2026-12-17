@@ -40,7 +40,6 @@
  * 以为存在一个通用最优值；做成编译期常量则要求使用它的人先回答
  * "我的临界区有多长"，再用 -D 覆盖去量。
  *
- * 默认值 1 是量出来的，不是抄来的。README 6.3 的扫描（10 线程、临界区
  * 只有一条 +=）显示：阈值 1 比 mutex 慢 11%，8 慢 1.9 倍，64（glibc 的
  * PTHREAD_MUTEX_ADAPTIVE_NP 是 100 的量级）慢 6.2 倍，线程越多差距越大。
  * 原因是每次失败的 trylock 都要把锁所在的缓存行抢到自己手里，持锁方反而
@@ -149,7 +148,6 @@ static long long asm_add(long long *value, long long delta) {
 	                 : "0"(delta)
 	                 : "cc", "memory");
 
-	/* old 是加之前的旧值，加上 delta 就是新值 */
 	return old + delta;
 }
 
@@ -255,7 +253,6 @@ void counter_destroy(counter *c) {
 	case COUNTER_KIND_SPIN:
 		/*
 		 * 先销毁锁，再释放承载它的内存块：pthread_spin_destroy 之后
-		 * 这块内存就不能再被任何线程使用，但 free 之前它仍然存在。
 		 * 顺序反过来（先 free 再 destroy）是对已释放内存操作，
 		 * 按 C11 6.2.4p2 属于未定义行为。
 		 */
@@ -300,7 +297,6 @@ long long counter_add(counter *c, long long delta) {
 			 *
 			 * 循环体里没有 pause / yield。教科书建议自旋时插一条 pause，
 			 * 但在这台 Zen 3 上量了 A/B：阈值 64 时加 pause 反而慢 4~10%
-			 * （README 6.3）。差异成因没查清，就没有为它留下一条分支——
 			 * 一条量不出收益的指令，只有在能解释它为什么该在的时候才值得留。
 			 */
 			for (spins = 0; spins < COUNTER_ADAPTIVE_SPINS; spins++) {
@@ -376,7 +372,6 @@ long long counter_get(const counter *c) {
 		/*
 		 * adaptive 的读路径不跟着写路径自旋：读只在一轮结束时发生一次，
 		 * 自旋省下的等待时间摊到整轮里量不出来，反而多一条要维护的路径。
-		 * 若将来出现读远多于写的用法，这里应当也改成有界自旋（README 9.7）。
 		 *
 		 * 从 const counter * 上读 c->u.mtx.lock，得到的类型是
 		 * pthread_mutex_t *const（const 限定的是这个指针值，不是它指向的锁），

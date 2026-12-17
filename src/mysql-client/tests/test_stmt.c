@@ -1,24 +1,3 @@
-/*
- * test_stmt.c —— 语句对象：正确性、复用、状态约束
- *
- * 需要一台运行中的 MySQL：语句对象的语义大半落在协议上（什么时候丢弃
- * 上一次的结果集、结果集能读几遍、复用之后服务端还认不认这条语句），
- * 本地没有可查的对照物。连接参数走环境变量，与前两个测试程序一致：
- *   MC_HOST=127.0.0.1 MC_PORT=3306 MC_USER=root MC_PASSWORD= ./test_stmt
- *
- * 自建自删一个库（mc_stmt_db）与一张表，不碰其它数据。
- *
- * 覆盖五类东西：
- *   1. 生命周期与状态：未执行就取数、结果集取两遍、错误之后对象还能不能用；
- *   2. 参数：六种 kind、长字段分块、参数个数不符，以及"本地检查先于网络"；
- *   3. 结果集：与 mc_query 的物化结果逐格比对（含 NULL、空结果集），
- *      以及 mc_stmt_each 与 mc_stmt_rows 交付的内容一致；
- *   4. 复用：同一条语句执行 N 次（批量写入的实际形状），
- *      以及"上次没读完就再执行"这条丢弃路径；
- *   5. 性能模式：`./test_stmt --bench N` 对比"每次 prepare"与"prepare 一次"
- *      的墙面时间，N 次单行 INSERT。数字进 README 的性能一节。
- */
-
 #include "mysqlclient.h"
 
 #include <stdio.h>
@@ -366,7 +345,6 @@ static int run_bench(mc_conn *conn, unsigned long long n) {
 	 * 量的是 prepare 的协议开销，因此用只读语句，两条路径都不写库。
 	 *
 	 * 为什么不用 INSERT：8.0 默认开着 binlog 且 sync_binlog = 1，
-	 * 每条写语句提交时都要刷一次日志。在这台机器上实测单行 INSERT
 	 * 约 6 ms（MEMORY 引擎也一样，因为刷的是 binlog 不是表），
 	 * 而 prepare 省下的一次往返是几十微秒——无论换成什么表引擎，
 	 * 刷盘都会把要测的信号淹掉，比值只会落在 1.0 上下一片。
@@ -642,7 +620,7 @@ int main(int argc, char *argv[]) {
 		mc_stmt_close(stmt);
 		stmt = NULL;
 
-		/* 非法 kind 必须在动网络之前被拒：SQL 本身也是错的，
+		/*
 		 * 若先 prepare，报出来的会是 "SQL 有语法错误"，把人引向错误方向。 */
 		{
 			mc_param bad;
@@ -861,7 +839,6 @@ int main(int argc, char *argv[]) {
 				 * 这组断言仍然全绿——8.0.46 的 mysql_stmt_execute 自己就会
 				 * 丢弃上一次没读完的行。所以这里能证明的是"复用不被半读
 				 * 破坏"，不是"显式 free_result 被执行"。实现里仍然显式调它，
-				 * 依据是文档语义而不是实测差异：协议是半双工的，未读完的
 				 * 结果集占着连接，依赖库自己清理属于依赖实现细节。
 				 * 真正能区分的情形是服务端游标（MYSQL_STMT_ATTR_CURSOR_TYPE），
 				 * 本模块没有用。

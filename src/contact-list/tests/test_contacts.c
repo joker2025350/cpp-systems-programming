@@ -189,7 +189,6 @@ static void test_duplicate(void) {
 
 /*
  * 顺序必须是插入顺序。
- * 旧实现用头插法，打印出来是倒序，且 save 写出的文件也是倒序——
  * 存到文件再读回来，顺序又反一次。这里盯住的就是这一点。
  */
 static void test_insert_order(void) {
@@ -347,7 +346,6 @@ static int make_library(contact_book *book) {
 
 /*
  * 存取互逆：保存再读回来，每一条的每个字段都必须与原来完全相同。
- * 这是旧实现最严重的一处缺陷——它写出的格式自己读不回来，
  * 每往返一次，电话号码前面就多一个 "phone:"。
  */
 static void test_roundtrip(void) {
@@ -455,20 +453,20 @@ static void test_legacy_files(void) {
 	expect_int("a.txt 条数", (long)contacts_count(&book), 4);
 
 	item = contacts_first(&book);
-	expect_str("a.txt 第 1 条姓名", item->name, "liaoqf");
-	expect_str("a.txt 第 1 条电话", item->phone, "23456543789");
+	expect_str("a.txt 姓名", item->name, "liaoqf");
+	expect_str("a.txt 电话", item->phone, "23456543789");
 
 	item = contacts_next(item);
-	expect_str("a.txt 第 2 条姓名", item->name, "zhaomeiping");
-	expect_str("a.txt 第 2 条电话", item->phone, "14583943453");
+	expect_str("a.txt 姓名", item->name, "zhaomeiping");
+	expect_str("a.txt 电话", item->phone, "14583943453");
 
 	item = contacts_next(item);
-	expect_str("a.txt 第 3 条姓名", item->name, "wangbojing");
-	expect_str("a.txt 第 3 条电话", item->phone, "15889650380");
+	expect_str("a.txt 姓名", item->name, "wangbojing");
+	expect_str("a.txt 电话", item->phone, "15889650380");
 
 	item = contacts_next(item);
-	expect_str("a.txt 第 4 条姓名", item->name, "qiuxiang");
-	expect_str("a.txt 第 4 条电话", item->phone, "43563456123");
+	expect_str("a.txt 姓名", item->name, "qiuxiang");
+	expect_str("a.txt 电话", item->phone, "43563456123");
 
 	expect_int("a.txt 恰好 4 条",
 	           contacts_next(item) == NULL, 1);
@@ -482,11 +480,10 @@ static void test_legacy_files(void) {
 	              CONTACTS_OK);
 	expect_int("b.txt 条数", (long)contacts_count(&book), 4);
 	item = contacts_first(&book);
-	expect_str("b.txt 第 1 条电话", item->phone, "98765678123");
+	expect_str("b.txt 电话", item->phone, "98765678123");
 	contacts_destroy(&book);
 
 	/*
-	 * c.txt：2 条。旧实现会解析成 "phone:344567754"，
 	 * 因为它把逗号后的空格当成了字段名与值的分隔符。
 	 */
 	data_path(path, sizeof path, "c.txt");
@@ -497,12 +494,12 @@ static void test_legacy_files(void) {
 	expect_int("c.txt 条数", (long)contacts_count(&book), 2);
 
 	item = contacts_first(&book);
-	expect_str("c.txt 第 1 条姓名", item->name, "king");
-	expect_str("c.txt 第 1 条电话", item->phone, "344567754");
+	expect_str("c.txt 姓名", item->name, "king");
+	expect_str("c.txt 电话", item->phone, "344567754");
 
 	item = contacts_next(item);
-	expect_str("c.txt 第 2 条姓名", item->name, "wbj");
-	expect_str("c.txt 第 2 条电话", item->phone, "1234567865");
+	expect_str("c.txt 姓名", item->name, "wbj");
+	expect_str("c.txt 电话", item->phone, "1234567865");
 	contacts_destroy(&book);
 }
 
@@ -696,10 +693,9 @@ static void test_index_lifecycle(void) {
 	expect_int("16 条时桶数仍为 16", (long)st.buckets, 16);
 	expect_int("16 条时 entries 为 16", (long)st.entries, 16);
 
-	/* 第 17 条：插入后条数超过桶数，必须扩容到 32 */
 	(void)contacts_add(&book, "u15", "0");
 	(void)contacts_index_get(&book, &st);
-	expect_int("第 17 条触发扩容，桶数 32", (long)st.buckets, 32);
+	expect_int("触发扩容，桶数 32", (long)st.buckets, 32);
 	expect_int("扩容后 entries 仍等于条数", (long)st.entries, 17);
 	expect_int("扩容后老记录仍能找到",
 	           contacts_find(&book, "alice") != NULL, 1);
@@ -933,7 +929,7 @@ static void test_index_shrink(void) {
 	expect_int("收缩：不收缩时 entries 等于 count", (long)st.entries, 256);
 
 	/* 再删一条：255 < 1024/4，桶数减半 */
-	expect_int("收缩：删掉第 769 条", remove_names(&book, 256, 255), 1);
+	expect_int("收缩：删掉", remove_names(&book, 256, 255), 1);
 	(void)contacts_index_get(&book, &st);
 	expect_int("收缩：装载因子低于 1/4 时桶数减半", (long)st.buckets, 512);
 	expect_int("收缩后 entries 等于 count", (long)st.entries, 255);
@@ -1067,12 +1063,12 @@ static void test_order_by_name(void) {
 	/* ---- 顺序 ---- */
 	status = contacts_order(&book, arr, 3);
 	expect_status("排序：三条返回 OK", status, CONTACTS_OK);
-	expect_str("排序：第 1 条是 alice", arr[0]->name, "alice");
-	expect_str("排序：第 2 条是 bob",   arr[1]->name, "bob");
-	expect_str("排序：第 3 条是 carol", arr[2]->name, "carol");
+	expect_str("排序：是 alice", arr[0]->name, "alice");
+	expect_str("排序：是 bob",   arr[1]->name, "bob");
+	expect_str("排序：是 carol", arr[2]->name, "carol");
 
 	/* 填进去的是节点指针，不是副本：电话必须与原记录一致 */
-	expect_str("排序：第 2 条电话仍是原值", arr[1]->phone, "137");
+	expect_str("排序：电话仍是原值", arr[1]->phone, "137");
 	expect_int("排序：拿到的是同一个对象",
 	           arr[1] == contacts_find(&book, "bob"), 1);
 

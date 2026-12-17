@@ -173,7 +173,6 @@ typedef struct {
  * 时间 + 时钟 + 栈地址的混合值。第一条正常时熵是充分的；
  * 降级路径只保证"不同进程、不同时刻大概率不同"，不保证密码学强度。
  *
- * 取种子的目的是挡住"离线构造一批同桶姓名"的哈希洪泛（README 9.7）：
  * 桶下标不只取决于姓名，还取决于进程才知道的种子，构造者无法离线算。
  * 它挡不住在线自适应探测——攻击者能观察耗时并逐步逼近，那种情形需要
  * 真正的 keyed PRF（如 SipHash），不在本模块范围内。
@@ -244,7 +243,6 @@ contacts_status contacts_add(contact_book *book, const char *name, const char *p
  * 按姓名删除。找到并释放节点后返回 CONTACTS_OK，
  * 没有这个姓名时返回 CONTACTS_ERR_NOTFOUND。
  *
- * 删除后指针不再有效，调用方不要在删除之后继续使用之前拿到的
  * const contact *——这是释放后使用，ASan 会报 heap-use-after-free。
  *
  * 删除可能顺带把桶表减半（装载因子低于 1/4 时），这一次重挂是 O(n)，
@@ -259,11 +257,9 @@ contacts_status contacts_remove(contact_book *book, const char *name);
  *
  * 平均 O(1)：内部有哈希索引，按姓名直接定位到桶链，链长在装载因子
  * 不超过 1.0 的前提下平均 1 条多一点。最坏情形退化为 O(n)，
- * 条件是大量姓名落在同一个桶上（哈希洪泛，见 README 9.7）。
  * 索引是内部结构，不影响任何返回值。
  *
  * 返回的指针在下一次 contacts_add / contacts_remove / contacts_clear
- * 之前保持有效。注意 contacts_add 可能触发 malloc，也可能触发索引扩容
  * 并在内部重排桶链，但两者都不会移动已有节点，因此已有的指针在追加之后
  * 仍然有效；只有删除和清空才会让它失效。
  */
@@ -304,8 +300,6 @@ const contact *contacts_next(const contact *c);
  *
  * 排序键是姓名的字节序，即 strcmp 的语义。按 C11 7.24.4.4，
  * strcmp 把两个字符串的字节当作 unsigned char 逐个比较，与 LC_COLLATE
- * 无关。具体后果："Zoe" 排在 "alice" 之前（'Z'=0x5A < 'a'=0x61），
- * 中文按 UTF-8 编码字节排序，而不是拼音序。选字节序的理由写在 README 3.12：
  * 排序结果必须只取决于数据本身，不能取决于进程启动时恰好设了什么 locale。
  *
  * 这个函数是 const 的：不改链表、不改索引、不移动节点，
@@ -343,7 +337,6 @@ contacts_status contacts_order(const contact_book *book,
  *     name: liaoqf,telephone: 23456543789      （逗号后无空格，标签不同）
  *     name: king, phone: 344567754             （逗号后有空格）
  *
- * 两个字段都是"取标签冒号之后、到下一个分隔符之前的全部内容并去掉
  * 两端空白"，不依赖"第一个空格在哪"这种偶然位置。
  * 因此写出去的内容一定读得回来——存取互逆。
  */
@@ -398,7 +391,6 @@ const char *contacts_status_string(contacts_status status);
 
 /*
  * 校验一个字段值是否满足 contacts_add 的要求。
- * 供命令行层在调用 contacts_add 之前给出具体提示用；
  * 单独暴露是因为"字段不合法"和"重名"要给用户不同的指引。
  *
  * capacity 传入目标字段的容量（含 '\0'），例如 CONTACT_NAME_MAX。

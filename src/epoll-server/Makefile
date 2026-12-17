@@ -1,5 +1,4 @@
 # ============================================================
-# epoll-server 模块（入库态）
 #
 # 一个模块两个可执行文件，因为源素材就是两个配套的程序：
 #   bin/epoll-server     多端口监听的 epoll 服务端（src/tcp_server.c）
@@ -13,7 +12,6 @@
 #
 # 与仓库里五个成型的模块相比，这里少了 include/ 与 lib*.a，也少了
 # check / bench / tsan：两个源文件都是"全部逻辑写在 main 里"的单文件程序，
-# 没有对外接口可拆。拆分属于第二阶段（2026-12-20 ~ 2026-12-26），见 README 第 2 节。
 # ============================================================
 
 CC       ?= cc
@@ -24,7 +22,6 @@ OUT      ?= bin
 SERVER   := $(OUT)/epoll-server
 CLIENT   := $(OUT)/mul-port-client
 
-# 两个目标给不同的 feature test macro，是分别实测的结果而不是照搬：
 #
 #   服务端用到的 socket/bind/listen/accept/setsockopt/recv（<sys/socket.h>）、
 #   close（<unistd.h>）、epoll_*（<sys/epoll.h>）、htons/INADDR_ANY

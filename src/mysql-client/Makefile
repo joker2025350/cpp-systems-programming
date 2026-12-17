@@ -20,7 +20,6 @@
 #   2. pkg-config mysqlclient
 #   3. make MYSQL_CFLAGS=... MYSQL_LIBS=...
 #
-# 没有免密 sudo 的机器上，第 3 条是可用的：
 #   apt-get download libmysqlclient-dev libmysqlclient21
 #   for f in *.deb; do dpkg-deb -x "$f" root; done
 #   make MYSQL_CFLAGS="-I$PWD/root/usr/include/mysql" \
@@ -39,7 +38,6 @@ CFLAGS   ?= -std=c11 -Wall -Wextra -Wconversion -O2 -g
 # 默认扩展，驱动层用到的 stat / S_ISREG 因此需要显式声明特性宏。
 CPPFLAGS += -Iinclude -D_POSIX_C_SOURCE=200809L
 
-# 本机凭据。config.h 不入库（见 .gitignore），存在时才把它编进去；
 # 不存在时 main.c 用一组"只连本机、无密码"的默认值，
 # 因此从干净检出执行 make 不会因为找不到 config.h 而失败。
 ifneq ($(wildcard config.h),)

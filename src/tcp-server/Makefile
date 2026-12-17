@@ -8,17 +8,14 @@
 #   make test       构建并运行离线用例（接口与监听链路 + 回环上的一对真实连接）
 #   make check      跑命令行行为检查（缺参数、退出码、输出）
 #   make sanitize   ASan + UBSan 重新构建并跑 test 与 check（产物在 bin/sanitize/）
-#   make bench      暂无可比的吞吐，打印原因后正常退出（见 README 第 6 节）
 #   make clean      删除 bin/（含全部变体）
 #
-# 2026-12-13 拆库：socket / bind / listen / accept / epoll_ctl / recv / close
 # 从原来的单文件程序里搬进 libtcpserver.a，src/main.c 退化成薄驱动。
 # 驱动只链接静态库、不重复编译模块源码——"库能被独立链接"因此每构建一次
 # 就被验证一次。
 #
 # test 与 check 的分工：test 是库的单元用例（进程内，只用回环，不出网卡）；
 # check 是命令行这个交付物的行为（缺参数、退出码、起来之后不自己退出）。
-# 入库阶段两者混在一个 smoke.sh 里，拆库之后各归各位。
 # ============================================================
 
 CC       ?= cc
@@ -30,7 +27,6 @@ CFLAGS   ?= -std=c11 -Wall -Wextra -Wconversion -O2 -g
 # 不给这个目录就得写相对路径，两处写法迟早不一致。
 CPPFLAGS += -Iinclude
 
-# 这里**没有** feature test macro，是 2026-11-25 入库时实测、2026-12-13 拆库后
 # 复测的结果，不是照搬：socket / bind / listen / accept / recv（<sys/socket.h>）、
 # close（<unistd.h>）、epoll_*（<sys/epoll.h>）、htons（<arpa/inet.h>）在
 # glibc 2.35 的头文件里都是无条件声明，不受 __USE_MISC 控制。
@@ -67,7 +63,6 @@ $(OUT):
 $(OUT)/%.o: src/%.c | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) -c $< -o $@
 
-# 2026-12-15：驱动在 EMFILE 时要退避，用了 nanosleep，需要
 # _POSIX_C_SOURCE >= 199309L；-std=c11 打开 __STRICT_ANSI__，严格模式下
 # glibc 不给这个声明。只加在 main.o 上，库（tcpserver.o）仍然零宏。
 $(OUT)/main.o: CPPFLAGS += -D_POSIX_C_SOURCE=200809L
@@ -91,7 +86,6 @@ $(TESTAPI): tests/test_api.c $(LIB) | $(OUT)
 #
 # 它**要 feature test macro**：用例里有一次 100 毫秒的沉默期，用 nanosleep 实现，
 # 而 nanosleep 与 struct timespec 要 _POSIX_C_SOURCE >= 199309L——-std=c11 打开
-# __STRICT_ANSI__，glibc 在严格模式下不给任何 _POSIX_C_SOURCE，实测不定义这个宏
 # 时 nanosleep 是隐式声明（C11 6.5.2.2p6 起不允许）。回环地址另用
 # htonl(INADDR_LOOPBACK)，不碰 inet_pton（它也在 __USE_MISC 之后）。
 # 这条宏只加在这个目标上，不要挪进全局 CPPFLAGS——库本身仍然零宏。
@@ -125,12 +119,11 @@ sanitize-run: all $(TESTAPI) $(TESTLOOP)
 
 # 现在没有可比的吞吐。驱动每个事件只读 1024 字节、读完立刻 printf("%s")，
 # 于是量出来的是 stdio 的格式化速度加"每事件一次 epoll_wait"的往返，
-# 与网络栈无关（README 第 6 节）。可量的对象要等第 1、2、18 条改完——
 # 那时读路径能读到 EAGAIN、输出搬出关键路径，单连接吞吐才有意义。
 # 留这个目标是为了让根 Makefile 的 make bench 不必按模块写例外。
 bench:
 	@printf 'tcp-server：暂无可比的吞吐——驱动每事件只读 1024 字节，\n'
-	@printf '  量出来的主要是 printf 的格式化速度（README 第 6 节）。\n'
+	@printf '  量出来的主要是 printf 的格式化速度。\n'
 
 clean:
 	rm -rf $(OUT)

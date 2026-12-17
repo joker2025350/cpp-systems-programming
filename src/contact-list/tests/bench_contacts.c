@@ -299,7 +299,6 @@ int main(void) {
 		r->save = bench_save(&book);
 		r->load = bench_load(&r->loaded);
 
-		/* 统计必须在 destroy 之前取，destroy 会释放桶数组 */
 		if (contacts_index_get(&book, &r->stats) != CONTACTS_OK) {
 			(void)fprintf(stderr, "取索引统计失败\n");
 			contacts_destroy(&book);

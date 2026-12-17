@@ -122,13 +122,11 @@ mc_status mc_file_write(const char *path, const void *buf, size_t len) {
 	 *
 	 * 必须在这里取，而不是 rename 之后：rename 之后原来的 inode 已经
 	 * 被摘掉了，新 inode 的权限是 fopen 按 0666 & ~umask 算出来的，
-	 * 与目标文件原来的权限没有关系。实测 0600 的文件被覆盖一次就变成
 	 * 0664（umask 002），这是一个静默的权限放宽——一个原本只有自己能读的
 	 * 导出文件，写第二次之后同组用户也能读了。
 	 *
 	 * stat 跟随符号链接：path 是链接时取到的是被指向文件的权限。
 	 * 这里只关心权限位，因此用 stat 而不是 lstat；至于"rename 会替换
-	 * 链接本身"这件事，属于另一个语义，见 README 的已知局限。
 	 */
 	has_target = (stat(path, &target) == 0);
 	if (has_target) target_mode = (mode_t)(target.st_mode & 0777);
@@ -163,7 +161,6 @@ mc_status mc_file_write(const char *path, const void *buf, size_t len) {
 	}
 
 	/*
-	 * 把权限位在写数据之前就定下来。
 	 *
 	 * 顺序有讲究：fopen 刚创建的临时文件是 0666 & ~umask（常见 0664），
 	 * 若目标是 0600，在"创建"与"改权限"之间它是空的，还没有内容可泄露；

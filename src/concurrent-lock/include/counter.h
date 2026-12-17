@@ -1,36 +1,3 @@
-/*
- * counter.h —— 并发计数器模块的公开接口
- *
- * 模块职责：提供同一个"原子/非原子自增"语义的六种实现，
- * 让调用方在同一套接口下比较它们的正确性与吞吐。
- *
- * 六种实现：
- *   raw      裸自增，没有任何同步。数据竞争，结果必然小于期望值。
- *            存在的意义只有一个：证明竞态确实会丢更新。
- *   mutex    pthread_mutex_lock / unlock
- *   spin     pthread_spin_lock / unlock
- *   atomic   编译器 builtin __atomic_add_fetch，可移植
- *   asm      x86 内联汇编 lock; xaddq，仅在 x86 上可用
- *   adaptive 有界自旋后转阻塞：先做 COUNTER_ADAPTIVE_SPINS 次
- *            pthread_mutex_trylock，全部失败才调 pthread_mutex_lock。
- *            语义与 mutex 完全相同，差别只在等待策略。
- *
- * 为什么用不透明句柄（opaque handle）而不像 04/05 那样公开结构体：
- * 内部要放 pthread_mutex_t 与 pthread_spinlock_t（1.1.0 起改为指向它们的指针，
- * 但类型仍在公开接口之外）。公开它们意味着头文件必须 include <pthread.h>，
- * 把 pthread 的类型和宏泄漏给每一个调用方；
- * 还要固定住两种锁在结构体里的偏移，任何平台只要 pthread 内部布局不同
- * 就 ABI 不兼容。用不透明句柄，头文件只依赖 <stddef.h>，
- * 内部结构随便改，调用方不必重新编译。
- *
- * 代价是对象只能在堆上分配。这一点与本仓库 04/05 有意不同：
- * 那两个模块的成员都是定长数组与指针，栈分配没有副作用；
- * 这里不能，因为同步原语必须由 init 函数初始化。
- *
- * 线程模型：所有函数对同一个 counter 的并发调用都是安全的
- * （raw 除外——它按定义不做任何同步）。
- */
-
 #ifndef COUNTER_H
 #define COUNTER_H
 

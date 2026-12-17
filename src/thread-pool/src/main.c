@@ -1,26 +1,3 @@
-/*
- * main.c —— threadpool 模块的命令行驱动
- *
- * 只链接 libthreadpool.a，不重复编译模块源码：这样"这个模块能被独立链接"
- * 在每次构建时都被验证一次。
- *
- * 子命令：
- *   run     [-t 线程数] [-n 任务数] [-w 每个任务的忙等毫秒]
- *   bounded [-t 线程数] [-c 队列上限] [-n 任务数] [-w 每个任务的忙等毫秒]
- *   timeout [-c 队列上限] [-w 占住线程毫秒] [-m 超时毫秒]
- *   drain   [-t 线程数] [-n 任务数] [-w 每任务忙等毫秒] [-m 等待上限毫秒]
- *   spawn   [-n 任务数]        对照组：每个任务新建一个线程
- *   help
- *
- * run 与 spawn 用同一份任务函数与同一份工作量，两者的耗时可以直接比较。
- * bounded 与 run 的区别只在创建方式与提交方式：有界队列 + 阻塞式提交，
- * 因此可以观察背压计数。
- * timeout 在 bounded 的基础上再给等待加一个截止时间，用来观察"等到不到"这个
- * 结果本身——它只能从返回码读出来，耗时分不清"等到了"与"等到放弃"。
- * drain 把同样的截止时间用在屏障上（等任务全部做完），并打印返回瞬间与排空后的
- * 两组计数：这两组相等说明屏障是真的到了，不等说明超时之后任务仍在继续执行。
- */
-
 #include "threadpool.h"
 
 #include <pthread.h>
@@ -349,7 +326,6 @@ static int cmd_timeout(int nthreads, int capacity, double hold_ms, int timeout_m
 	 * 2) 填满队列。此刻占位任务已被取走、队列为空，所以正好放得下 capacity 个
 	 *    filler；一个也不多提交，输出的计数才是确定的。
 	 *
-	 *    为什么能确定"在截止时间之前不会腾出空位"：FIFO 决定队头的 filler 要等
 	 *    占位任务忙完才轮到，而占位任务要忙 hold_ms > timeout_ms。
 	 */
 	for (int i = 0; i < capacity; i++) {

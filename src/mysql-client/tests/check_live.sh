@@ -117,7 +117,6 @@ check_contains "结果集带列名 note" "note" "$OUT"
 # ------------------------------------------------------------
 # 1b. 流式取数（each）：输出必须与 sql 逐字节相同
 #
-# 两个子命令都打印表头：列名由列名回调在交付第一行之前给出，
 # 因此整份输出可以整体 cmp，不再需要"去掉表头再比"。
 # NULL 打印成 NULL、空串打印成空字段这两条在流式路径上走的是另一段代码
 # （bind_result + fetch_column），cmp 一并覆盖。
@@ -163,7 +162,6 @@ check_equal "each -n 1 输出表头加一行" "$OUT" "$(printf 'id\n1')"
 ERR=$("$CLI" each -q "SELECT id FROM $TBL ORDER BY id" -n 2 2>&1 >/dev/null)
 check_contains "each -n 2 只交付两行" "2 行" "$ERR"
 
-# 表达式列名：没有别名时服务器给的就是表达式原文
 OUT=$("$CLI" each -q "SELECT 1 + 1" 2>/dev/null)
 check_equal "each 打印表达式列名" "$OUT" "$(printf '1 + 1\n2')"
 
@@ -176,7 +174,6 @@ OUT=$("$CLI" each -q "UPDATE $TBL SET note='x' WHERE id=999" 2>&1)
 check_exit "each 收到无结果集语句时退出码 1" 1 $?
 check_contains "each 提示改用 mc_exec" "mc_exec" "$OUT"
 
-# 语法错误在 prepare 阶段被拒
 OUT=$("$CLI" each -q "SELECT FROM" 2>&1)
 check_exit "each 语法错误退出码 1" 1 $?
 check_contains "each 语法错误报 prepare" "prepare" "$OUT"
@@ -298,7 +295,6 @@ check_equal "零字节 BLOB 的长度是 0" \
 	"$("$CLI" sql -q "SELECT LENGTH(u_img) FROM $TBL WHERE id=103" 2>/dev/null | tail -1)" \
 	"0"
 
-# ---- 失败路径：都必须在连库之前或执行之前给出可读的原因 ----
 
 OUT=$("$CLI" exec-params -q "INSERT INTO $TBL(id, note) VALUES(?,?)" \
 	-a int:200 2>&1)
@@ -385,9 +381,7 @@ OUT=$("$CLI" stmt -q "SELECT ? AS v" -a int:9 -r 3 2>/dev/null)
 check_equal "SELECT -r 3 打印 3 份表头与 3 行数据" \
 	"$(printf '%s\n' "$OUT" | wc -l)" "6"
 
-# 参数个数不符：语句已经 prepare 成功，错在 execute 之前。
 # 用 UPDATE 而不是 INSERT：INSERT 的"占位符个数与列数不一致"会被服务端
-# 在 prepare 阶段就以 "Column count doesn't match value count" 拒掉，
 # 那样测到的是服务端的语法检查，不是本模块的占位符核对。
 OUT=$("$CLI" stmt -q "UPDATE $TBL SET note=? WHERE id=?" -a text:x 2>&1)
 check_exit "占位符多于参数时退出码 1" 1 $?

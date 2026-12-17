@@ -1,24 +1,3 @@
-/*
- * test_params.c —— mc_exec_params 的类型往返与失败路径
- *
- * 需要一台运行中的 MySQL：参数绑定只能对真实服务器验证。
- * "绑好之后会变成什么值"由服务端的类型转换决定，客户端库只负责把
- * 字节与类型码发出去，本地没有可查的对照物。
- * 连接参数走环境变量，与 test_stream.c 同一套：
- *   MC_HOST=127.0.0.1 MC_PORT=3306 MC_USER=root MC_PASSWORD= ./test_params
- *
- * 自建自删一个库（mc_params_db）与一张表，不碰其它数据。
- *
- * 覆盖四类东西：
- *   1. 五种 kind 各自的往返值，含 64 位整数的两个端点；
- *   2. 长字段（len > MC_BLOB_CHUNK）走 send_long_data 的那条路径，
- *      含"恰好一块"与"一块加一字节"的边界；
- *   3. 多个参数混在一起时的对位关系——尤其两个长字段在同一语句里，
- *      send_long_data 用的是参数下标，串一位就会把内容写进别的列；
- *   4. 失败路径：占位符个数不符、kind 非法、data 为 NULL、
- *      把 SELECT 交给只处理写语句的接口。
- */
-
 #include "mysqlclient.h"
 
 #include <stdio.h>

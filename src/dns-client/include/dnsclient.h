@@ -1,32 +1,3 @@
-/*
- * dnsclient.h —— dns-client 模块的对外接口
- *
- * 接口分三组，对应一次 DNS 查询的三个阶段：
- *
- *   报文构造   dns_create_header / dns_create_question / dns_build_request
- *   应答解析   dns_parse_response
- *   连接管理   dns_client_query（目标地址、端口、超时都由调用方给）
- *              dns_client_commit（沿用模块默认值的一次查询）
- *
- * 2026-11-27 从单文件程序拆出。拆分只动了链接属性与文件位置：函数体逐行沿用
- * 2026-11-23 入库的那份（原始素材 D:\6. DNS协议与请求\code\dns.c）。
- * 2026-11-28 起按 README 待办的顺序逐条修：先是解析的接口与游标（加 len 形参、
- * 全程核对边界、压缩指针要求回退），2026-11-29 是 TTL 的 4 字节读取、`type` 的
- * `ntohs` 与"库不再写 stdout"，2026-11-30 是接收超时与可指定的目标地址，
- * 2026-12-04 是最高位为 1 的 TTL 按 RFC 2181 §8 当作 0。
- * 未修的条目仍原样留在 README 第 8 节。
- *
- * 为什么结构体是可见的、不做成不透明句柄：报文是按字段直接写内存的，
- * 调用方必须先有一块可写的 struct dns_header / struct dns_question。
- * 改成不透明句柄要同时引入一对构造/析构函数，那已经属于接口设计，
- * 会和"先修哪条缺陷"纠缠在一起，单独排一次做更清楚。
- *
- * 字节序：报文里所有 16 位、32 位字段都是网络字节序（大端，RFC 1035 §2.3.2
- * 规定传输格式为 big-endian）。本头文件里凡是 unsigned short 成员，
- * 存进去之前都要 htons，读出来之后都要 ntohs。struct dns_header 的成员名
- * 用的是报文里的字段名，不是主机序的语义。
- */
-
 #ifndef DNSCLIENT_H
 #define DNSCLIENT_H
 
@@ -51,7 +22,6 @@
 struct dns_header {
 
 	unsigned short id;			/* 事务 ID。RFC 1035 §4.1.1 只要求应答原样带回；
-								 * 2026-12-03 起由 getrandom(2) 取，取值不可预测
 								 * （RFC 5452 §9.2） */
 	unsigned short flags;
 
@@ -81,13 +51,11 @@ struct dns_question {
  * dns_items_free 释放（也可以各自 free，规则见该函数的注释）。
  *
  * ttl 是**这条记录自己的** TTL，单位秒，已经由解析函数从网络字节序转成主机序。
- * 2026-11-29 之前它没有落脚点：只能在解析函数里 printf 出来，既断言不了，
- * 也把库和 stdout 绑在一起（README 第 8 节第 1、13 条）。
  *
  * 取值恒在 0 .. 2147483647（2^31 - 1）之间：RFC 2181 §8 把 TTL 定义为无符号数，
  * 发送时只占 32 位字段的低 31 位、最高位固定为 0，并要求接收方把最高位为 1 的值
  * 整个当作 0。这条规则由 dns_parse_response 执行，调用方拿到的就是"有效 TTL"，
- * 不必再判断（第 15 条，2026-12-04 修）。 */
+  */
 struct dns_item {
 	char *domain;
 	char *ip;
@@ -101,8 +69,7 @@ struct dns_item {
  * 返回 0；header 为 NULL 返回 -1；**取不到随机数也返回 -1**——ID 可预测的查询
  * 在 RFC 5452 §9.2 的意义上等于把缓存投毒的门槛降到"猜时间"，宁可不发。
  *
- * 2026-12-03 之前 ID 是 `random()`，种子每次调用都用 `time(NULL)` 重置，
- * 同一秒内的两次查询拿到同一个 ID（README 第 8 节第 3 条，已修）。 */
+  */
 int dns_create_header(struct dns_header *header);
 
 /* 把点分域名编码成 QNAME 写进 question，并填 qtype = htons(1)（A）、
@@ -111,7 +78,6 @@ int dns_create_header(struct dns_header *header);
  *
  * 返回 0；参数为 NULL 返回 -1；分配 name 失败返回 -2。
  *
- * 缺陷（第 9 条）：label 长度按 (unsigned char) 截断，不检查单 label ≤ 63 字节、
  * 整个域名 ≤ 253 字节的上限（RFC 1035 §2.3.4）。 */
 int dns_create_question(struct dns_question *question, const char *hostname);
 
@@ -121,7 +87,6 @@ int dns_create_question(struct dns_question *question, const char *hostname);
  * 返回值是**写入的字节数**（合法输入下为 12 + question->length + 4），
  * 不是 0/-1 那种错误码风格；参数为 NULL 时返回 -1，两者靠符号区分。
  *
- * 缺陷（第 8 节第 4、11 条）：不检查 rlen 够不够，也不检查 header 里的
  * 计数字段与实际问题是否一致——报文长度由调用方自己记住。 */
 int dns_build_request(struct dns_header *header, struct dns_question *question,
                       char *request, int rlen);
@@ -129,9 +94,7 @@ int dns_build_request(struct dns_header *header, struct dns_question *question,
 /* 解析一份应答报文，把其中的 A 记录收进 *domains。
  *
  * buffer 是收到的原始字节，len 是**实际收到的字节数**（`recvfrom` 的第三个
- * 返回值就是它，类型相同，直接传）。2026-11-28 之前这个函数拿不到长度，
  * 只能按报文内部的长度字段推进指针，一份被截断或伪造的应答可以让它读到
- * 缓冲区之外；现在每一步推进都对照 len 核对（README 第 8 节第 4、5 条）。
  *
  * 返回值：写进 *domains 的 A 记录条数（可以是 0，见下）；以下情况返回 -1，
  * 并把 *domains 置 NULL：
@@ -142,7 +105,6 @@ int dns_build_request(struct dns_header *header, struct dns_question *question,
  *     指向后面的位置（RFC 1035 §2.3.4 与 §4.1.4）；
  *   - 分配 A 记录数组或字符串失败。
  * 这些情况共用一个 -1，调用方无法区分"报文坏了"与"内存不够"——
- * 第 8 节第 14 条（错误码不成体系）仍未处理。
  *
  * ANCOUNT 为 0（例如 NXDOMAIN）时返回 0 且 *domains 为 NULL，调用方不必
  * 判空就能 free(NULL)。
@@ -151,13 +113,8 @@ int dns_build_request(struct dns_header *header, struct dns_question *question,
  * 每条的 domain / ip 各自 calloc，数组本身 calloc——三者都归调用方，
  * 用 dns_items_free(*domains, 返回值) 一次释放。
  *
- * 它只填结构体，不写 stdout。2026-11-29 之前这里会用 printf 打出域名、地址与
- * TTL；库函数写 stdout 是接口缺陷（第 13 条），那两行现在在驱动里。
  *
  * TTL 按 RFC 1035 §4.1.3 的 4 字节字段读、`ntohl` 转成主机序，存在
- * struct dns_item.ttl 里（第 1、2 条，2026-11-29 修）。最高位为 1 的值按
- * RFC 2181 §8 整个当作 0，所以交出去的 ttl 不会超过 2^31 - 1（第 15 条，
- * 2026-12-04 修）。
  */
 int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains);
 
@@ -182,7 +139,6 @@ void dns_items_free(struct dns_item *items, int count);
 /* 向 server_ip:port 发一次 A 记录查询，最多等 timeout_ms 毫秒的应答。
  *
  * 五个"怎么连"的要素都在形参里：查哪个域名、发给谁、发到哪个端口、等多久。
- * 2026-11-30 之前这一层把服务器地址与端口写成编译期常量（README 第 8 节
  * 第 7、10 条），于是"超时"这条路径连测都没法测——断言需要把包发到一个
  * 已知不会有人应答的地方，而目标地址改不了。
  *
@@ -213,13 +169,11 @@ void dns_items_free(struct dns_item *items, int count);
  * 出错时 errno 尽量保留原值（内部 close 造成的覆盖会被还原）。
  *
  * 收到的数据报先与请求配对，配不上就丢掉、继续等剩下的预算
- * （第 8 节第 16 条，2026-12-02 关闭）。配对看两处：
  *   - 前 2 字节的事务 ID 与请求相同（RFC 1035 §4.1.1：ID 由发起查询的一方
  *     选取，应答原样带回，请求方靠它把应答配上查询）；
  *   - 问题段第一段的 QNAME 与请求相同，比较大小写无关（RFC 1035 §2.3.3）。
  * QDCOUNT 为 0 的应答判为不匹配：§4.1.2 要求应答复制问题段，没有问题段的
  * 报文无法证明它是这次查询的答案。代价是不合规的错误应答会表现为超时
- * （RCODE 本来也还没读，见第 14 条）。QTYPE / QCLASS 尚未比对。
  *
  * items 与 count 的约定与 dns_client_commit 相同：进入时无条件清空。 */
 int dns_client_query(const char *domain, const char *server_ip,
@@ -238,13 +192,11 @@ int dns_client_query(const char *domain, const char *server_ip,
  * 只传其中一项时，另一项由函数自己释放，不会漏。
  *
  * 保留这个函数是因为驱动的命令行还没开始收这些参数——CLI 契约要和错误码
- * 一起重新定义（README 第 8 节第 14 条），今天只把库这一层打开。
  *
  * 返回值同 dns_client_query，包括 DNS_ERR_TIMEOUT。
  *
- * 缺陷（第 8 节第 10 条，已修一半）：库不再把地址写死，但驱动仍然只能查
  * 默认服务器；`inet_addr` 换成 `inet_pton` 的那一半已经修了。
- * 缺陷（第 8 节第 7 条，2026-11-30 关闭）：不再永久阻塞。 */
+  */
 int dns_client_commit(const char *domain, struct dns_item **items, int *count);
 
 #endif /* DNSCLIENT_H */

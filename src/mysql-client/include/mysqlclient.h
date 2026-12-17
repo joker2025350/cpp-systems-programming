@@ -1,22 +1,3 @@
-/*
- * mysqlclient.h —— MySQL 客户端模块的公开接口
- *
- * 设计目标：调用方使用本模块时**不需要 Include <mysql.h>**，
- * 也不需要链接位置正确的 libmysqlclient。
- *
- * 做法是把 MYSQL 句柄藏进不透明类型 mc_conn 里（见下），
- * 头文件因此不出现任何 MySQL 的类型、宏与结构体。
- * 这一条不是洁癖：libmysqlclient 的头文件会把 my_bool、MYSQL、
- * MYSQL_BIND 等名字塞进全局命名空间，而它们的定义随 8.0 前后的版本
- * 变化（my_bool 已在 8.0.1 起被移除）。调用方一旦 Include 它，
- * 就绑定了具体的库版本。接口层不暴露它，升级库时调用方不用重编。
- *
- * 名词约定：
- *   连接（connection）  一次到服务器的会话，由 mc_conn 表示。
- *   语句（statement）   服务器端预编译的 SQL，带 ? 参数占位符。
- *   结果集（result set）一条查询返回的行与列，由 mc_rows 承载。
- */
-
 #ifndef MYSQLCLIENT_H
 #define MYSQLCLIENT_H
 
@@ -69,7 +50,6 @@ typedef enum {
  *
  * 全部按值拷贝进结构体，模块不持有指针，调用方可以放心让 opt 出作用域。
  * 密码同样是拷贝：这是本模块唯一存储明文密码的地方，mc_close 之后
- * 随 mc_conn 一起被释放（不清零，见 README"已知局限"）。
  * ------------------------------------------------------------------ */
 typedef struct {
     char         host[MC_HOST_MAX];
@@ -151,8 +131,7 @@ mc_status mc_options_check(const mc_options *opt);
  * 可以在工作线程里直接调用：libmysqlclient 的 mysql_init 内部会完成
  * 本线程的客户端库初始化（等价于显式调用 mysql_thread_init）。
  * 但库的**进程级**初始化（mysql_library_init）不是线程安全的一次性动作，
- * 因此程序中第一条连接应当在创建线程之前建立——本模块的并发用例就是
- * 在主线程先连一次再起线程（见 README 8.2）。 */
+  */
 mc_status mc_open(const mc_options *opt, mc_conn **out);
 
 /* 关闭并释放句柄。传 NULL 是安全的空操作，可以无条件调用。 */
@@ -194,10 +173,8 @@ const char *mc_error(const mc_conn *conn);
  * 连错误描述都不记（mc_error 仍是空串或上一次的文本），错误号自然也不动。
  * 判断"这次调用有没有给出原因"要先看 mc_error 是否为空串；只有它记录了
  * 一条新描述时，这两个值才是这次失败的身份。这条缝属于既有行为
- * （见 README 已知局限），统一与否要改动所有入口的参数检查，另算一次。
  *
  * conn 为 NULL 时读线程局部的那一份，与 mc_error(NULL) 的用法一致。
- * mc_open 返回的句柄在没有任何失败之前，号是 0、SQLSTATE 是 "00000"。
  *
  * 注意这不是 errno：本模块内部不使用 errno 传错误（多线程下 errno
  * 虽也是线程局部的，但它的取值域属于 POSIX，不能塞 MySQL 的号）。
@@ -249,7 +226,6 @@ void mc_rows_free(mc_rows *rows);
  * length 数组本身也属于"回调期间有效"，同样不能保存。
  *
  * 列名不走这个回调：它是结果集的属性而不是行的属性，因此在
- * mc_query_each_ex 里由单独的 mc_cols_fn 在交付第一行之前调用一次。
  * ------------------------------------------------------------------ */
 
 /* 返回 0 继续取下一行，返回非 0 停止。 */
@@ -259,9 +235,6 @@ typedef int (*mc_row_fn)(void *ctx, const char *const *cell,
 /* 列名回调：一次拿到整个结果集的列名，返回 0 继续取数，返回非 0 放弃取数。
  *
  * 单独成一个回调，而不是把 names 加进 mc_row_fn，理由是列名属于结果集、
- * 不属于行：它是服务器元数据的一部分，在取到第一行之前就已经完整。
- * 每行都传一遍既浪费，也表达不出"第一行之前就知道"这个事实——
- * 而"打印表头"恰好必须发生在第一行之前，用行回调实现就得先把第一行
  * 存在调用方那边等表头打完，为一个本来不存在的顺序依赖增加状态。
  *
  * 三条契约：
@@ -279,9 +252,7 @@ typedef int (*mc_cols_fn)(void *ctx, const char *const *names, size_t cols);
 /* 逐行取数：每一行都调用一次 fn，max 行内存占用与总行数无关。
  *
  * out_rows 可以为 NULL；非 NULL 时写入**已交付给回调的行数**，
- * 包括触发提前停止的那一行，以及中途失败之前已经交付的那些行——
  * 这些行确实已经被回调处理过，把它们算进去，调用方才能据以续算。
- * 函数在开始取数之前就写 0，因此失败时它也不会是未定义的值。
  *
  * 停止的两种来源要分清：
  *   - fn 返回非 0：这是调用方主动停止，函数返回 MC_OK；
@@ -303,7 +274,7 @@ typedef int (*mc_cols_fn)(void *ctx, const char *const *names, size_t cols);
 mc_status mc_query_each(mc_conn *conn, const char *sql,
                         mc_row_fn fn, void *ctx, size_t *out_rows);
 
-/* 同 mc_query_each，另外在交付第一行之前调用一次 on_cols 交付列名。
+/*
  *
  * on_cols 为 NULL 时行为与 mc_query_each 逐字节相同（连内存分配也不做）。
  * 列名是拷贝出来的：实现从服务器元数据里取出后放进自己的缓冲区，
@@ -311,7 +282,6 @@ mc_status mc_query_each(mc_conn *conn, const char *sql,
  * 的任何对象生命周期。
  *
  * 顺序固定为：prepare → execute → on_cols（若有）→ 逐行 fn。执行失败
- * （语法错、表不存在、权限不足）发生在 on_cols 之前，此时一行列名也
  * 不会交付——调用方看到一个回调都没被调用的失败，不会误以为表头已经
  * 打出去了。 */
 mc_status mc_query_each_ex(mc_conn *conn, const char *sql,
@@ -322,7 +292,6 @@ mc_status mc_query_each_ex(mc_conn *conn, const char *sql,
  * 参数绑定
  *
  * 术语：参数化语句（parameterized statement）指 SQL 文本里用 ?
- * 占位、值在执行之前单独绑定的写法。服务器先把语句编译成执行计划
  * （这一步叫 prepare），值在协议上是另一种报文，永远不会被当作 SQL
  * 文本解析。因此值里出现引号、反斜杠、注释符都不会改变语句结构——
  * 把值拼进 SQL 字符串则是另一回事：拼接发生在客户端，服务器看到的
@@ -360,7 +329,6 @@ typedef enum {
  *     };
  *
  * data 的**生命周期**：模块不拷贝数据，只把它绑上去。指针必须在
- * mc_exec_params 返回之前一直有效（包括其中的长字段分块发送阶段）。
  * 这一条与 mc_rows / 行回调的语义相反，用的时候容易记混，故写明。
  *
  * len 大于 MC_BLOB_CHUNK 的 TEXT / BLOB 参数改走 send_long_data：
@@ -391,7 +359,6 @@ typedef struct {
  * prepare）。params 为 NULL 而 n 非 0 返回 MC_ERR_PARAM。
  *
  * kind 不在 mc_param_kind 之内、或 TEXT / BLOB 的 data 为 NULL 而 len
- * 非 0 时返回 MC_ERR_PARAM。这两个检查在 prepare 之前完成：
  * 它们与服务器无关，先检查就不必为一个本地错误付一次网络往返。
  *
  * affected 可以为 NULL；非 NULL 时只在成功路径被写入，语义与 mc_exec 相同。
@@ -428,7 +395,6 @@ mc_status mc_exec_params(mc_conn *conn, const char *sql,
  *   mc_exec_params / mc_query_each_ex  一次性的语句，调用方不管生命周期；
  *   mc_stmt                            可复用的语句，调用方负责关闭。
  * 前者等价于"prepare、执行一次、关闭"，因此两者在**结果**上没有差异，
- * 差别只有往返次数（性能一节有实测）与对象的所有权。
  * ------------------------------------------------------------------ */
 
 /* 语句对象（不透明）。与 mc_conn 同理：内部持有 MYSQL_STMT，
@@ -461,16 +427,12 @@ size_t mc_stmt_columns(const mc_stmt *st);
 
 /* 执行一次。params / n 的约定与 mc_exec_params 完全相同：
  * n 必须等于 mc_stmt_param_count()，参数个数不符返回 MC_ERR_PARAM；
- * kind 非法、TEXT / BLOB 的 data 为 NULL 而 len 非 0 在动网络之前就被拒。
  *
  * 参数只在本次调用期间被读取（含长字段的 send_long_data 分块阶段），
  * execute 返回之后调用方可以立刻释放它指向的内存。语句对象**不**保存
  * 参数缓冲区——这与 mc_query_each 的回调"只在回调期间有效"是同一类约定，
- * 但与 mc_param 的注释并不冲突：那里说的"活到 mc_exec_params 返回之前"
- * 在这里换成"活到 mc_stmt_execute 返回之前"。
  *
  * 允许语句返回结果集。返回结果集时，行由 mc_stmt_rows / mc_stmt_each 取，
- * 二者取走的就是**这次**执行的结果；在取完（或丢弃）之前再 execute 是允许的，
  * 实现会先把上一次的剩余行读掉丢弃——协议是半双工的，未读完的结果集占着
  * 连接，此时直接发下一条命令会得到 "Commands out of sync"，
  * 而"只取前 N 行就复用语句"是合法用法，报错不合适。
@@ -519,7 +481,6 @@ mc_status mc_stmt_each(mc_stmt *st, mc_cols_fn on_cols, mc_row_fn fn, void *ctx,
 
 /* 关闭并释放语句对象。传 NULL 是安全的空操作。
  *
- * 调用它之前不需要把结果集读完：mysql_stmt_close 会连同未读的行一起丢掉。
  * 但**必须先于 mc_close(conn)**——见 mc_stmt_prepare 的说明。
  */
 void mc_stmt_close(mc_stmt *st);
@@ -535,7 +496,6 @@ void mc_stmt_close(mc_stmt *st);
  *
  * 本函数是 mc_exec_params 的包装：一个 MC_PARAM_BLOB 参数、n = 1。
  * SQL 里出现多个 ? 时返回 MC_ERR_PARAM（占位符个数与参数个数不等），
- * 而不是只绑第一个。这条在包装之前是个隐患：那时绑定数组只有 1 个元素，
  * mysql_stmt_bind_param 却会按占位符个数去读，第二个参数落在栈上
  * 相邻的内存里——值不确定，却可能 execute 成功。
  * 需要多参数时直接用 mc_exec_params。 */

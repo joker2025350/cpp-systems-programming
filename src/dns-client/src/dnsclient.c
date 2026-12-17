@@ -1,32 +1,6 @@
-/*
- * dnsclient.c —— 手写 DNS 查询报文并解析应答（UDP，系统调用层）
- *
- * 来源：D:\6. DNS协议与请求\code\dns.c（2019 年的课程示例）。
- * 2026-11-23 作为"入库态"进仓库，2026-11-27 拆成本文件 + include/dnsclient.h +
- * 薄驱动 src/main.c。
- *
- * 2026-11-28 起进入"逐条修缺陷"：先是解析侧（长度形参 + 边界核对 +
- * 压缩指针必须回退，README 第 8 节第 4、5 条）；2026-11-29 修了 TTL 的
- * 4 字节读取与 `type` 的字节序转换（第 1、2 条），同时把打印从库里搬走、
- * 把结果的释放规则收进 dns_items_free（第 6、13 条）；2026-11-30 给连接管理
- * 加了接收超时（第 7 条），并把目标地址、端口、超时提成 `dns_client_query`
- * 的形参（第 10 条的一半）；2026-12-02 先比对事务 ID 与问题段的 QNAME，
- * 不匹配的数据报丢掉继续等（第 16 条），等待上限因此从"每次 recvfrom"变成
- * "整次查询共用一份预算"；2026-12-03 事务 ID 换掉 srandom(time)+random()，
- * 改由 getrandom(2) 取（第 3 条）；2026-12-04 最高位为 1 的 TTL 按
- * RFC 2181 §8 当作 0（第 15 条）。报文构造（第 9、11 条）仍未改动。
- *
- * 入库时为了零警告做过五处编译层改动（语义不变），逐条写在 README 的
- * "实现记录"里；这里不再重复。
- *
- * 内部与对外的分界：is_pointer / dns_name_read / read_u16 仍在文件内 static，
- * 它们没有独立意义（一个判压缩指针的高 2 位，一个带边界地读域名，一个带边界地
- * 读 16 位字段）；其余五个函数在 include/dnsclient.h 里有声明。
- */
-
 #include "dnsclient.h"
 
-/* 没有 <stdio.h>：2026-11-29 起库里不再有任何 printf（第 13 条），
+/*
  * 不引用 stdio 让"库不碰 stdout"这件事在编译期就成立。 */
 #include <string.h>
 #include <strings.h>
@@ -47,16 +21,14 @@
 
 /* 默认接收超时（毫秒）。取值只影响 dns_client_commit 这一个便捷入口；
  * dns_client_query 要多少由调用方给。2 秒的依据：同一台服务器上正常应答的
- * 往返时间在毫秒级（README"性能"一节），而 RFC 1035 §4.2.1 建议的 UDP 重传
  * 间隔是秒级——等满两秒还没收到，就不该再等。 */
 #define DNS_TIMEOUT_MS		2000
 
 #define DNS_HOST			0x01
 #define DNS_CNAME			0x05
 
-/* 取 2 字节不可预测的值填进 *out（README 第 8 节第 3 条，2026-12-03 关闭）。
+/*
  *
- * 2026-12-03 之前这里是 `srandom((unsigned int)time(NULL)); id = random();`：
  * 每次调用都拿当前秒数重新播种，同一秒内的两次调用因此得到同一个序列，
  * 报文的事务 ID 完全相同。RFC 5452 §9.2 把"事务 ID 与源端口不可预测"列为
  * 缓存投毒的第一道防线，可预测的 ID 把需要猜的位数从 16 位降到"猜时间"。
@@ -71,7 +43,7 @@
  *      退到 /dev/urandom 读 2 字节。它同样不可预测，只是多两次系统调用。
  *
  * 两条路都失败才返回 -1：拿不到不可预测的 ID 就不该构造报文，否则等于把
- * 第 3 条又放回去。 */
+  */
 static int random_u16(unsigned short *out) {
 	unsigned char buf[sizeof(unsigned short)];
 	size_t got = 0;
@@ -125,7 +97,7 @@ int dns_create_header(struct dns_header *header) {
 	if (header == NULL) return -1;
 	memset(header, 0, sizeof(struct dns_header));
 
-	/* ID 取不可预测值（第 3 条）。失败时整个报文头不成立：flags 与 QDCOUNT
+	/*
 	 * 填得再对，ID 可预测的查询也不该发出去。 */
 	if (random_u16(&id) < 0) return -1;
 	header->id = id;
@@ -232,8 +204,6 @@ static int is_pointer(int in) {
 #define DNS_MAX_LABEL		63
 
 /* 从 msg 的 off 处原样取出 2 字节，按本机字节序解释成 16 位值，**不做网络序
- * 转换**——转换留在调用点，这样"这一处该用 ntohs 还是 htons"的缺陷仍然原样
- * 留在原来那行（第 8 节第 2 条，今天没修）。
  *
  * 用 memcpy 而不是 *(unsigned short *)(msg + off)：按 C11 6.3.2.3p7，指针转换
  * 的结果未按目标类型对齐时行为未定义。报文里的字段从任意偏移开始，而缓冲区
@@ -269,7 +239,6 @@ static int read_u32(const unsigned char *msg, size_t len, size_t off,
  * 时是各 label 的长度字节 + 内容 + 根标签；带指针时只算到指针为止，指针指向
  * 的那一段不重复计入。失败返回 -1。
  *
- * 与 2026-11-27 之前的 dns_parse_name 有三处差别，都是第 4、5 条缺陷的修法：
  *   1. 每一步都对照 len，越出 len 一律返回 -1，不再顺着报文自称的长度读下去；
  *   2. 压缩指针必须**回退**（目标偏移严格小于当前偏移）。RFC 1035 §4.1.4 说
  *      指针指向"报文里先前出现过的"域名，所以回退是协议本身的要求，不只是
@@ -408,13 +377,12 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 
 		/* RFC 2181 §8 把 TTL 规定为"最小 0、最大 2^31 - 1 的无符号数"，发送时
 		 * 编码在 32 位字段的低 31 位，最高位固定为 0；同一节要求接收方把最高位
-		 * 为 1 的值**整个当作 0**（原文："Implementations should treat TTL
 		 * values received with the most significant bit set as if the entire
 		 * value received was zero."）。
 		 *
 		 * 不这样做的后果是一份 4 字节全 1 的 TTL 会变成 4294967295 秒（约 136
 		 * 年）——它比"这条记录早就过期"更坏：调用方拿到的是一个看起来完全合法
-		 * 的时长，没有任何迹象说明这个值本来就不可用。第 15 条，2026-12-04 修。 */
+		  */
 		if ((ttl & 0x80000000U) != 0U) ttl = 0;
 
 		if (read_u16(msg, len, off + 8, &raw) < 0) goto bad;
@@ -437,7 +405,7 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 			if (inet_ntop(AF_INET, netip, ip, sizeof(ip)) == NULL) goto bad;
 
 			/* 只填结构体，不打印。格式化输出是驱动的事：库不知道 stdout
-			 * 有没有被重定向或关掉（第 13 条，2026-11-29 关闭）。 */
+			  */
 			list[cnt].domain = (char *)calloc(strlen(aname) + 1, 1);
 			if (list[cnt].domain == NULL) goto bad;
 			memcpy(list[cnt].domain, aname, strlen(aname));
@@ -459,7 +427,7 @@ int dns_parse_response(const char *buffer, size_t len, struct dns_item **domains
 
 bad:
 	/* 失败路径必须自己收尾：已经收进 list 的字符串若不在这里释放，
-	 * 就是解析侧"新造"的泄漏（与第 6 条那条正常路径的泄漏不同）。 */
+	  */
 	dns_items_free(list, cnt);
 	return -1;
 
@@ -494,7 +462,7 @@ static int remaining_ms(const struct timespec *start, int budget_ms) {
 	return budget_ms - (int)elapsed;
 }
 
-/* 一份应答是否属于这次查询（README 第 8 节第 16 条）。
+/*
  *
  * 两条判据，都要满足：
  *
@@ -509,7 +477,6 @@ static int remaining_ms(const struct timespec *start, int budget_ms) {
  *      大小写不保证与请求一致，报文形态也可能不同（压缩与否）。
  *
  * QDCOUNT 为 0 时判为不匹配：§4.1.2 要求应答把问题段复制回去，一份没有
- * 问题段的报文无法证明它是这次查询的答案。代价写在 README 第 8 节第 16 条：
  * 不合规的错误应答（例如只带 RCODE 的 REFUSED）会表现为超时，而不是被当成
  * "零条记录"交出去。
  *
@@ -517,7 +484,7 @@ static int remaining_ms(const struct timespec *start, int budget_ms) {
  * 应答"在这条 socket 上一样，都是不该被采纳的数据，丢掉继续等即可。
  *
  * 只比 QNAME，不比 QTYPE / QCLASS：本库只会问 A / IN，而解析侧也只收 A 记录，
- * 记在待办里。 */
+  */
 static int response_matches(const unsigned char *req, size_t reqlen,
                             const unsigned char *resp, size_t resplen) {
 	unsigned short qdcount;
@@ -577,7 +544,7 @@ int dns_client_query(const char *domain, const char *server_ip,
 	/* UDP 的 connect 不握手，只做两件事：给这个 socket 绑一个默认对端、
 	 * 过滤掉其他来源的报文（POSIX connect(3p)）。它失败说明本端没能建立
 	 * 到该地址的关联，后面的 sendto 也发不出去，所以按错误返回——
-	 * 原代码把返回值 printf 出来就不再管，那行打印随第 13 条一起去掉了。 */
+	  */
 	ret = connect(sockfd, (struct sockaddr *)&servaddr, sizeof(servaddr));
 	if (ret < 0) {
 		(void)close(sockfd);
@@ -597,7 +564,7 @@ int dns_client_query(const char *domain, const char *server_ip,
 	length = dns_build_request(&header, &question, request, (int)sizeof(request));
 
 	/* QNAME 的字节已经拷进 request，这块 malloc 的缓冲区到此不再需要。
-	 * 原代码从未释放它（第 6 条的另一半），函数返回后就不可达了。 */
+	  */
 	free(question.name);
 	question.name = NULL;
 
@@ -614,11 +581,9 @@ int dns_client_query(const char *domain, const char *server_ip,
 	 * （POSIX clock_gettime(3p)）。 */
 	(void)clock_gettime(CLOCK_MONOTONIC, &t0);
 
-	/* 等一份配得上这次查询的应答。不匹配的数据报按第 16 条丢掉、继续等
-	 * 剩下的时间——旧实现拿到第一个数据报就当作本次查询的结果，同一台
+	/*
 	 * 服务器晚到的旧应答因此能冒充答案。
 	 *
-	 * 上限仍然只有一个 timeout_ms，由整次查询共用（第 7 条）：每轮按剩余
 	 * 预算重设 SO_RCVTIMEO，所以 n 份垃圾报文不会把总等待拖成 n 倍。
 	 * timeout_ms <= 0 时不设上限，退回"一直等到有配得上的应答或出错"——
 	 * 那正是这个参数的既有语义：调用方自己保证对端会回包。 */
@@ -627,7 +592,7 @@ int dns_client_query(const char *domain, const char *server_ip,
 			int remain = remaining_ms(&t0, timeout_ms);
 			struct timeval tv;
 
-			/* 预算在等之前就用完了（上一份数据报回来得太晚），按超时返回，
+			/*
 			 * 而不是拿一份已经过期的预算再调一次 setsockopt。errno 设成
 			 * EAGAIN，与 recvfrom 自己超时那条路径保持一致。 */
 			if (remain <= 0) {

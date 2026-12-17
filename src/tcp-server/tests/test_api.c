@@ -1,47 +1,3 @@
-/*
- * test_api.c —— 接口与监听链路检查（2026-12-13 建立，2026-12-14 扩充）
- *
- * 拆库那天能离线断言的只有两类事实：拆分是否真的发生了（签名、常量、
- * "驱动能不能只靠 libtcpserver.a 链接起来"），以及不碰网络的那半条链路
- * ——建 socket、绑端口、listen、往 epoll 集合里加一项。这三步的每一个结果
- * 都能用 getsockopt / getsockname 这类"读回来再看"的方式核对，不需要对端。
- *
- * 2026-12-14 加的是 tcp_server_set_nonblock：它要的观测面是"标志字读回来
- * 有没有那一位、原来其它位还在不在"，全在 fcntl 这一层，同样不碰网络。
- * tcp_server_drain 的行为需要一对真实连接，在 tests/test_loop.c。
- *
- * 编译期就已经完成的两件事，不占检查项：
- *   - 签名契约：十个函数各取进一个显式写出完整类型的函数指针里，形参个数、
- *     类型、返回类型任一处漂移都直接编译错误。
- *   - 头文件自足与独立链接：本文件只 #include "tcpserver.h"，链接的只有
- *     libtcpserver.a，不编译任何模块源码。头文件漏一个 include 就编不过；
- *     库里缺一个符号就链接失败。
- *
- * 检查项里有两条不是在"期望的行为"，而是在钉**当前**的行为，等对应缺陷
- * 修掉时必须改写而不是照抄：
- *   - 端口 70000 被静默截成 4464（第 14 条：htons 的形参是 uint16_t）；
- *   - 对 -1 调 bind 得到 EBADF 而不是在库这一层被拦下（第 10 条：socket 的
- *     返回值不检查，-1 被当成描述符继续用）。
- * 同一个 fd 重复 ADD 得到 EEXIST 那两项不是钉缺陷：tcp_server_epoll_add 本来
- * 就原样返回 epoll_ctl 的值，2026-12-15 之前的问题是调用方（accept 内部与驱动）
- * 不看这个返回值（第 4 条），现在那两处都检查了——本文件另加了"未注册 fd 调
- * tcp_server_close → DEL 的 ENOENT 被报告、fd 仍被关闭"来钉 close 侧的契约。
- *
- * 2026-12-15 加的是三个失败通道里不需要真实连接的那半：accept(-1) 直接返回
- * -1 且 errno 保留 accept 的原因（第 3 条），listen 的 ADD / 无效 epfd 的 ADD
- * 都给出 epoll_ctl 的 errno（第 4 条），close 一个未注册 fd 时 DEL 失败被报告、
- * 但 fd 仍被关闭（第 4、5 条）。accept 的 EMFILE、注册失败后的 fd 回收、DEL
- * 与 close 的顺序需要真实连接，在 tests/test_loop.c。
- *
- * 不检查的：accept 之后的读写、连接关闭、ET 的丢数据。它们要一对真实连接，
- * 在 tests/test_loop.c；"一次写 65536 字节是否全部读出"也在那里。
- * 驱动这一层的端到端（起进程、数输出行数）由 check 与 README 第 5 节的
- * 实测记录承担。
- *
- * 用法：./bin/test_api
- * 输出：ok / FAIL 逐项，末行"检查项 N，失败 M"；退出码 0 表示全过。
- */
-
 #include "tcpserver.h"
 
 #include <stdio.h>
@@ -118,7 +74,6 @@ int main(void) {
 	(void)f_nonblock; (void)f_close;
 
 	/* 三个常量是接口的一部分：驱动拿它们定栈上缓冲区与事件数组的大小。
-	 * 单独钉住是因为 1024 这个数在 README 第 8 节第 1、16 条里各指一件事
 	 * （单次读上限、epoll_wait 单次返回上限），改错一个会静默改变量纲。 */
 	check("TCP_SERVER_BUFFER_SIZE 是 1024", TCP_SERVER_BUFFER_SIZE == 1024);
 	check("TCP_SERVER_EPOLL_EVENTS 是 1024", TCP_SERVER_EPOLL_EVENTS == 1024);
@@ -130,8 +85,7 @@ int main(void) {
 	check("tcp_server_socket 返回非负 fd", fd >= 0);
 	check("返回的 fd 是 SOCK_STREAM", sock_type(fd) == SOCK_STREAM);
 
-	/* 第 2 条在 socket 上的一次设置。字符设备与 socket 的 F_SETFL 是两段
-	 * 内核实现（setfl() 与 sock_fcntl()，2026-12-10 记过），两条路径各测一次，
+	/*
 	 * 下面那段用 /dev/null 测的另一条。 */
 	{
 		int fl = fcntl(fd, F_GETFL);
@@ -152,8 +106,8 @@ int main(void) {
 	check("tcp_server_listen 返回 0", tcp_server_listen(fd, TCP_SERVER_BACKLOG) == 0);
 	check("listen 之后本地端口不变", local_port(fd) == port);
 
-	/* 同一个端口绑第二次：内核拒绝。这不是模块的缺陷，是"绑端口"这件事
-	 * 的既有语义，也是第 12 条（backlog）之外唯一需要两台监听器的场景。 */
+	/*
+	  */
 	fd2 = tcp_server_socket();
 	errno = 0;
 	rc = tcp_server_bind_any(fd2, port);
@@ -161,22 +115,22 @@ int main(void) {
 	check("重复绑定时 errno 是 EADDRINUSE", errno == EADDRINUSE);
 	(void)close(fd2);
 
-	/* 第 14 条：htons 的形参是 uint16_t，70000 被截成 4464，bind 照样成功。
+	/*
 	 * 这条断言钉的是"静默截断"这个现状。修法（校验 1..65535 并返回错误）
 	 * 落地时，这两项要改成正面对照：70000 → -1 且 errno EINVAL。 */
 	fd3 = tcp_server_socket();
 	errno = 0;
 	rc = tcp_server_bind_any(fd3, 70000);
-	check("第 14 条：70000 绑成功（被截断）", rc == 0);
-	check("第 14 条：实际绑在 4464（70000 - 65536）", local_port(fd3) == 4464);
+	check("70000 绑成功（被截断）", rc == 0);
+	check("实际绑在 4464（70000 - 65536）", local_port(fd3) == 4464);
 	(void)close(fd3);
 
-	/* 第 10 条：socket 失败时返回 -1，这个 -1 被当成描述符继续传给 bind，
-	 * 于是失败原因变成 EBADF。库这一层不拦，正是原文的样子。 */
+	/*
+	  */
 	errno = 0;
 	rc = tcp_server_bind_any(-1, 0);
-	check("第 10 条：bind(-1) 返回 -1", rc == -1);
-	check("第 10 条：errno 是 EBADF 而不是 EMFILE", errno == EBADF);
+	check("bind(-1) 返回 -1", rc == -1);
+	check("errno 是 EBADF 而不是 EMFILE", errno == EBADF);
 
 	/* listen 在非 socket 的描述符上必须有可读的失败，而不是顺手崩掉。 */
 	nfd = open("/dev/null", O_RDONLY);
@@ -186,7 +140,6 @@ int main(void) {
 	check("其 errno 是 ENOTSOCK", errno == ENOTSOCK);
 	(void)close(nfd);
 
-	/* --- 第 2 条：非阻塞标志，观测面是 fcntl 读回的标志字 --- */
 
 	nfd = open("/dev/null", O_RDONLY);
 	check("/dev/null 打开成功（非 socket 描述符）", nfd >= 0);
@@ -243,21 +196,20 @@ int main(void) {
 	check("ADD(-1) 返回 -1", rc == -1);
 	check("ADD(-1) 的 errno 是 EBADF", errno == EBADF);
 
-	/* 无效的 epfd：tcp_server_epoll_add 原样返回 epoll_ctl 的 EBADF（第 4 条
+	/*
 	 * 要求调用方检查这个值；这里钉住值是可信的）。 */
 	errno = 0;
 	rc = tcp_server_epoll_add(-1, fd, EPOLLIN);
 	check("ADD 到无效 epfd 返回 -1", rc == -1);
 	check("其 errno 是 EBADF", errno == EBADF);
 
-	/* --- 第 3 条：accept 的失败通道（不需要真实连接的那半） --- */
 
 	/* -1 不是合法的监听 fd，accept 直接以 EBADF 失败；库立刻返回 -1，
 	 * errno 不再被 set_nonblock / epoll_add 的后续失败覆盖。 */
 	errno = 0;
 	rc = tcp_server_accept(-1, epfd);
-	check("第 3 条：accept(-1) 返回 -1", rc == -1);
-	check("第 3 条：其 errno 是 EBADF", errno == EBADF);
+	check("accept(-1) 返回 -1", rc == -1);
+	check("其 errno 是 EBADF", errno == EBADF);
 
 	/* --- 第 4、5 条：close 的失败通道 --- */
 
@@ -265,7 +217,6 @@ int main(void) {
 	 * errno 保留 ENOENT），但 close 仍然发生——不能因为集合操作失败就漏
 	 * 描述符。这两项同时钉住"先 DEL 再 close"与"DEL 失败不吞"。
 	 * 这里必须用 socket 而不是 /dev/null：对 /dev/null 这种不能进 epoll 的
-	 * 文件，内核在查成员关系之前就以 EPERM 拒绝（实测 errno = 1），
 	 * 测不到 ENOENT 那条分支。 */
 	{
 		int nfd3 = socket(AF_INET, SOCK_STREAM, 0);

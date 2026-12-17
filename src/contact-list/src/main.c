@@ -496,7 +496,6 @@ int main(int argc, char *argv[]) {
 	seed     = 0;
 	seed_set = 0;
 
-	/* 全局选项必须在命令之前 */
 	i = 1;
 	while (i < argc && argv[i][0] == '-') {
 		if (strcmp(argv[i], "-f") == 0) {
@@ -537,7 +536,6 @@ int main(int argc, char *argv[]) {
 	}
 
 	/*
-	 * 初始化放在选项解析之后：-s 只有在建索引之前生效才有意义。
 	 * 若先 init 再覆盖，虽然此时还没有节点、结果一样，但"先后无害"
 	 * 依赖"init 之后没有发生插入"这个隐含前提，不如把顺序写对。
 	 */

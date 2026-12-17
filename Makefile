@@ -72,7 +72,6 @@ bench:
 	done
 
 # 只转发给写了该目标的模块。竞态压力不是每个模块都有——它要的是"一次运行
-# 撞不到、多轮才稳定"的那类缺陷，写不出构造的模块不该为了对齐而硬凑一个。
 stress:
 	@for m in $(MODULES); do \
 		if grep -q '^stress:' src/$$m/Makefile 2>/dev/null; then \

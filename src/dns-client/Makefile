@@ -11,13 +11,10 @@
 #   make bench      暂无吞吐可量，打印原因后正常退出
 #   make clean      删除 bin/（含全部变体）
 #
-# 2026-11-27 拆库：报文构造、应答解析、连接管理从原来的单文件程序里搬进
 # libdnsclient.a，src/main.c 退化成薄驱动。驱动只链接静态库、不重复编译模块
 # 源码——"库能被独立链接"因此每构建一次就被验证一次。
 #
 # test 与 check 的分工：test 是库的单元用例（进程内，不碰网络）；
-# check 是命令行这个交付物的端到端行为。入库阶段两者混在一个 smoke.sh 里，
-# 拆库之后各归各位。
 # ============================================================
 
 CC       ?= cc
@@ -29,12 +26,9 @@ CFLAGS   ?= -std=c11 -Wall -Wextra -Wconversion -O2 -g
 # 不给这个目录就得写相对路径，两处写法迟早不一致。
 #
 # -D_POSIX_C_SOURCE=200809L：-std=c11 定义 __STRICT_ANSI__，关掉 glibc 的默认扩展，
-# 不给这个宏就看不到 strdup、clock_gettime、inet_pton 这些 POSIX 声明（实测：三个
 # 宏都不给时 strdup 与 clock_gettime 是隐式声明；按 C11 6.5.2.2p6 隐式声明已被移除，
 # 返回类型不是 int 时行为未定义）。
 #
-# 2026-12-03 之前这里还带 -D_DEFAULT_SOURCE，理由是 random / srandom 属于 BSD/SVID
-# 遗留接口，glibc 把它们藏在 __USE_MISC 之后。第 3 条修掉之后库里不再引用它们
 # （`nm -u bin/libdnsclient.a` 里没有 srandom / random / time），这个宏一并去掉；
 # 用 "只给 _POSIX_C_SOURCE" 一组单独编过一遍，0 警告。
 CPPFLAGS += -Iinclude -D_POSIX_C_SOURCE=200809L
@@ -82,7 +76,6 @@ $(TESTMSG): tests/test_message.c $(LIB) | $(OUT)
 $(TESTRESP): tests/test_response.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
 
-# 连接管理的用例（2026-11-30）。它自己 bind 127.0.0.1 上的临时端口，不需要
 # testdata/，也不需要外网；超时用例会真的等 150 ms，整套跑完约 0.2 秒。
 $(TESTNET): tests/test_net.c $(LIB) | $(OUT)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $< $(LIB) -o $@
@@ -116,12 +109,10 @@ sanitize-run: all $(TESTMSG) $(TESTRESP) $(TESTNET)
 
 # 现在没有可量的东西：单次查询的墙钟时间几乎全是到 DNS 服务器的 RTT，
 # 程序本身只有一次 malloc 和两次 memcpy，量出来的是网络噪声。有意义的是
-# 批量 + 并发在飞的吞吐，那要先有复用 socket 的结构（README 第 8 节第 12 条）。
 # 留这个目标是为了让根 Makefile 的 make bench 不必按模块写例外。
 bench:
 	@printf 'dns-client：暂无可量的吞吐——单次查询的耗时由 RTT 主导，\n'
-	@printf '  批量并发在飞的结构尚未实现（README 第 8 节第 12 条）。\n'
+	@printf '  批量并发在飞的结构尚未实现。\n'
 
 clean:
 	rm -rf $(OUT)
-

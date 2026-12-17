@@ -1,17 +1,3 @@
-/*
- * test_db.c —— 接口层测试（不要求运行中的数据库）
- *
- * 这个文件验证的是"动网络之前"和"动网络之后失败"这两类行为：
- * 参数校验、句柄生命周期、错误信息、连不上的时候返回什么。
- *
- * 为什么不测成功路径：那需要一台运行中的 MySQL，还要预置库、表和存储过程。
- * 把这类测试塞进 make test，结果是"没装数据库的机器上全红"，等于没有测试。
- * 成功路径的验证记录在 README 的"测试与验证"一节，用真实服务器跑。
- *
- * 它必须链接 libmysqlclient：一旦引用 mc_open，链接器就会把 mysqlclient.o
- * 拉进来，mysql_* 符号随之成为未定义符号。
- */
-
 #include "mysqlclient.h"
 
 #include <stdio.h>
@@ -48,7 +34,6 @@ static void check_true(const char *name, int cond) {
 	else      fail(name, "条件不成立");
 }
 
-/* 只为满足 mc_query_each 的回调参数；参数检查发生在它被调用之前 */
 static int noop_row(void *ctx, const char *const *cell,
                     const size_t *length, size_t cols) {
 	(void)ctx;

@@ -1,45 +1,10 @@
-/* ============================================================================
- *  threadpool_win32.c
- *  —— threadpool.c 的「Windows 可运行孪生版」
- *
- *  为什么要做这一份？
- *    原代码用的是 POSIX 的 pthread，Windows 的 MSVC 里没有这个库，
- *    所以你在本机根本编不过、看不到效果。
- *    本文件把 pthread 的每个函数一一换成 Windows 的等价物，
- *    结构、变量名、执行流程【完全一致】，另外修掉了原代码里的几个 bug。
- *
- *  【pthread → Windows 对照表】（这是本文件最值得记住的一张表）
- *    ┌─────────────────────────────┬──────────────────────────────────────────┐
- *    │ POSIX (Linux/macOS)         │ Windows (Win32 API)                      │
- *    ├─────────────────────────────┼──────────────────────────────────────────┤
- *    │ pthread_t                   │ HANDLE                                   │
- *    │ pthread_mutex_t             │ CRITICAL_SECTION                         │
- *    │ pthread_cond_t              │ CONDITION_VARIABLE                       │
- *    │ pthread_create              │ CreateThread                             │
- *    │ pthread_join                │ WaitForSingleObject(handle, INFINITE)     │
- *    │ pthread_mutex_init          │ InitializeCriticalSection                │
- *    │ pthread_mutex_lock          │ EnterCriticalSection                     │
- *    │ pthread_mutex_unlock        │ LeaveCriticalSection                     │
- *    │ pthread_cond_init           │ InitializeConditionVariable              │
- *    │ pthread_cond_wait           │ SleepConditionVariableCS                 │
- *    │ pthread_cond_signal         │ WakeConditionVariable                    │
- *    │ pthread_cond_broadcast      │ WakeAllConditionVariable                 │
- *    │ PTHREAD_XXX_INITIALIZER     │ （没有对应物，必须显式调用 init 函数）      │
- *    └─────────────────────────────┴──────────────────────────────────────────┘
- *
- *  编译运行：
- *    win_cpp.py build threadpool_win32.c --out build
- *    win_cpp.py run build/threadpool_win32.exe
- * ============================================================================ */
-
-
 /* ---------------------------------------------------------------------------
  * 第 1 部分：头文件
  * ------------------------------------------------------------------------- */
 
 #define WIN32_LEAN_AND_MEAN
 /*  告诉 windows.h："只给我常用那部分，别把那些又老又少用的头文件都拉进来。"
- *  作用是加快编译速度、减少名字冲突。定义必须写在 #include <windows.h> 之前。 */
+  */
 
 #include <windows.h>
 /*  Windows 的总头文件。上面那张对照表里的所有类型和函数都在这里。
@@ -48,14 +13,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-/*  这三个和原文件完全一样：printf / malloc / free / memset。
+/*
  *  注意这一部分【跨平台不需要改】——C 标准库在哪儿都长一样，
  *  只有"线程"这种和操作系统强相关的东西才需要换。 */
 
 
 
 /* ---------------------------------------------------------------------------
- * 第 2 部分：链表宏（与原文逐字相同，没有任何修改）
  *
  * 为什么能原样照搬？因为它们操作的是纯粹的指针，
  * 和操作系统没有半点关系。这就是"抽象"的好处：
@@ -280,7 +244,7 @@ static DWORD WINAPI nThreadPoolCallback(LPVOID arg) {
 		 *  这从设计上避免了重复执行。 */
 
 		LeaveCriticalSection(&worker->manager->mutex);
-		/*  [★重点] 注意解锁的位置——它在【执行任务之前】。
+		/*
 		 *
 		 *  为什么不干完活再放？
 		 *  那样 20 个工人就退化成一字长蛇阵，一次只有一个能干活，
@@ -413,7 +377,6 @@ int nThreadPoolCreate(ThreadPool *pool, int numWorkers) {
 		 *    3) 用完要 CloseHandle，否则句柄会一直占着系统资源。
 		 *
 		 *  【关键性质】它是"异步"的——立刻返回，新线程什么时候开始跑
-		 *  完全不受你控制。所以 worker 的字段必须在调用之前全部填好。
 		 *  本代码顺序是对的（先 memset、先赋 manager、先入册，再 CreateThread）。
 		 */
 
@@ -454,7 +417,6 @@ int nThreadPoolDestory(ThreadPool *pool) {
 		 *  少了个 = 1，等于什么都没干，工人永远不会下班。
 		 *  这类错误叫"无效语句"：语法合法，但没有任何效果。
 		 *
-		 *  【实测】本机 MSVC 2019 用 /W3 和 /W4 编译那一行，
 		 *  连一个警告都不给。也就是说：不报错、不崩溃、不提示，
 		 *  功能静静失效。这是最难查的一类 bug。
 		 *  唯一可靠的发现方式就是——真的跑一遍，并验证结果。
@@ -537,7 +499,7 @@ int nThreadPoolDestory(ThreadPool *pool) {
 		struct nTask *task = pool->tasks;
 		while (task != NULL) {
 			struct nTask *next = task->next;
-			/*  跑完之前就被丢弃的任务，在这里统一清理。
+			/*
 			 *  释放顺序：先把 next 存好，再释放任务里挂的用户数据，
 			 *  最后释放任务本身。 */
 			free(task->user_data);
@@ -574,7 +536,6 @@ int nThreadPoolPushTask(ThreadPool *pool, struct nTask *task) {
 	 *  调用栈看起来莫名其妙。提前拦住，问题定位就轻松得多。 */
 
 	EnterCriticalSection(&pool->mutex);
-	/*  拿锁。要改共享数据 tasks 链表，改之前必须锁门。 */
 
 	LIST_INSERT(task, pool->tasks);
 	/*  把任务插到链表【头部】。

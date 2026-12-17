@@ -52,10 +52,8 @@
  *
  * 若收缩也取 1/2，减半后装载因子会回到 1.0——表是满的。这不至于造成
  * 无限抖动（本实现的扩容判据是"插入后条数 > 桶数"，减半后 count <= nbuckets-1，
- * 要连插两条才会再扩容，实测 2000 轮"删一条加一条"只有 1 次重分配），
  * 但代价是刚还回去的内存立刻又处在"下一条记录就要拿回来"的状态，
  * 而插入路径上的最坏延迟正好落在内存最紧张的时刻。取 1/4 就没有这个窗口。
- * 这段推理的实测过程写在 README 3.11：先按教科书假设"1/2 会抖动"，
  * 写测试一量，发现抖动并不发生，于是把理由换成了实际成立的那一条。
  */
 #define CONTACTS_SHRINK_DIV ((size_t)4)
@@ -117,7 +115,6 @@ static uint64_t mix64(uint64_t x) {
  * 姓名 -> 桶下标所用的 64 位哈希值。
  *
  * seed 为 0 时就是纯 FNV-1a，与 1.3.0 的行为逐位相同，
- * 这样历史基准的桶分布仍然可以复现（README 9.7 与 7 节）。
  *
  * seed 非 0 时先异或进哈希值再雪崩一次。异或而非相加，是因为
  * 两个不同种子的低位若相同，相加会在高位产生进位、耦合相邻输入，
@@ -340,7 +337,6 @@ void contacts_clear(contact_book *book) {
 	item = book->head;
 	while (item != NULL) {
 		/*
-		 * next 必须在 free 之前取出来。写成
 		 *     free(item); item = item->next;
 		 * 是在已经释放的内存上读 item->next，典型的释放后使用。
 		 */
@@ -366,7 +362,6 @@ void contacts_clear(contact_book *book) {
 	/*
 	 * 种子不重置：clear 的语义是"释放内容"，这本书的身份（种子）没变。
 	 * 重置种子会让"clear 前后同一批数据落在不同的桶里"，
-	 * 调试时看到的桶分布就无法和 clear 之前对照。
 	 */
 }
 
@@ -600,12 +595,10 @@ static void rtrim(char *s) {
 /*
  * 解析一行。成功时 name/phone 被写成 '\0' 结尾的字符串。
  *
- * 规则：field1 = 行首到第一个逗号之前，field2 = 第一个逗号之后。
  * 每个字段先找到自己的标签冒号，取冒号后面的内容并去掉两端空白。
  * 标签本身不参与语义，因此 name/telephone/phone 都行。
  *
  * 这个写法与"找到第一个空格就当作字段名与值的分隔"的区别在于：
- * 逗号后面有没有空格不再影响结果。旧实现用"第一个空格"定位，
  * 于是 `name: king, phone: 344567754` 会把 `phone:` 一起吞进值里。
  */
 static contacts_status parse_line(const char *line, char *name, char *phone) {
@@ -613,7 +606,6 @@ static contacts_status parse_line(const char *line, char *name, char *phone) {
 	const char *field;
 	size_t      len;
 
-	/* 第一个字段的标签：冒号之前不能先出现逗号，否则说明没有标签 */
 	p = line;
 	while (*p != '\0' && *p != ':' && *p != ',') {
 		p++;
@@ -781,7 +773,6 @@ contacts_status contacts_load(contact_book *book, const char *path,
 		/*
 		 * fgets 读满缓冲区时不会带 '\n'。如果既读满了又没有换行符，
 		 * 说明这一行还没结束：把剩余字节吃掉，整行作废。
-		 * 不能让它留到下一轮当作新的一行——那样一行坏数据会变成两行。
 		 */
 		if (len == sizeof line - 1 && line[len - 1] != '\n') {
 			int ch;

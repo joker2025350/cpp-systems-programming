@@ -1,26 +1,3 @@
-/*
- * test_threadpool.c —— threadpool 模块的单元测试
- *
- * 覆盖十类行为：
- *   1. 参数校验与生命周期（含重复 create/destroy）
- *   2. 任务语义：每个提交的任务恰好执行一次，参数正确送达
- *   3. 队列语义：FIFO 顺序
- *   4. 并发语义：多生产者同时提交，计数不丢
- *   5. 同步语义：wait 的正确性、幂等性，以及工作线程调用 wait 被拒绝
- *   6. 停机语义：destroy 优雅停机（排空队列而不是丢弃）
- *   7. 有界队列与背压：容量约束、满即失败、阻塞提交、工作线程不等待空位
- *   8. 带截止时间的提交：时刻构造、超时、过去时刻、closed 优先、工作线程拒绝
- *   9. 带截止时间的屏障：排空即返回、超时之后任务仍会做完、与 destroy 并发
- *  10. 只读接口的 const 承诺：九个查询都能经 const threadpool * 调用
- *      （编译期断言，防止实现回头改用丢 const 的转型）
- *
- * 计数一律用 __atomic 内建函数。这些调用会被 ThreadSanitizer 识别为原子访问，
- * 因此测试本身在 TSan 下必须是干净的 —— 如果测试自己有数据竞争，
- * sanitizer 的报告就无法定位到被测代码。
- *
- * 编译：make test
- */
-
 #include "threadpool.h"
 
 #include <pthread.h>
@@ -89,7 +66,7 @@ static long atomic_load(const long *p) {
 	return __atomic_load_n(p, __ATOMIC_RELAXED);
 }
 
-/* 释放存储：把"在此之前写下的普通字段"与这个标志位的置位捆绑发布出去。
+/*
  * 与 wait_for_count 里的 ACQUIRE 读配对，构成一次 release/acquire 同步。 */
 static void atomic_store_release(long *p, long v) {
 	__atomic_store_n(p, v, __ATOMIC_RELEASE);
@@ -211,7 +188,6 @@ static void *producer_main(void *arg) {
  * 不能保证"工作线程已经取走 / 还没取走某个任务"。闸门把"队列此刻恰好处在
  * 目标状态"变成可以直接构造的事实，测试因此不依赖机器速度。
  *
- * 时间上限 max_ms 的作用是兜底：实现有缺陷时（比如本不该阻塞的地方阻塞了），
  * 闸门自行放开，测试报出 FAIL 而不是把 make test 挂死。挂死的测试不会给出
  * 任何定位信息，比失败还糟。
  */
@@ -238,7 +214,6 @@ static void gate_init(gate *g) {
 	 * pthread_cond_timedwait 的截止时间按"条件变量自身的时钟"解释，而这个时钟
 	 * 默认是 CLOCK_REALTIME（POSIX：pthread_condattr_getclock 的默认值即
 	 * CLOCK_REALTIME）。若拿 clock_gettime(CLOCK_MONOTONIC) 的返回值当截止时间
-	 * 传进去，它表示的是"开机以来的时长"（例如 5000 秒），会被当成 1970-01-01
 	 * 的某个时刻——早已过去，于是 timedwait 立刻返回 ETIMEDOUT，闸门一个任务
 	 * 都拦不住，退化成空操作。
 	 *
@@ -248,7 +223,6 @@ static void gate_init(gate *g) {
 	 *
 	 * 选 MONOTONIC 而不是把 deadline 改成 CLOCK_REALTIME：后者会被系统时间
 	 * 调整（NTP 步进）影响，一次向后的步进就能让 max_ms 变成任意长的等待，
-	 * 而 max_ms 存在的意义正是"实现有缺陷时不要把测试挂死"。
 	 */
 	rc = pthread_condattr_init(&attr);
 	if (rc == 0) {
@@ -408,7 +382,6 @@ static void *bounded_producer_main(void *arg) {
  * 由本测试自己构造的前置条件，不用于断言性能。
  *
  * 这里用 __ATOMIC_ACQUIRE 读，不是为了读到新值，而是为了建立"看到标志位之后，
- * 标志位之前写下的那些字段也可见"的 happens-before 关系。用 relaxed 读只能
  * 保证计数本身不撕裂，随后去读任务写下的普通字段仍然是一次数据竞争
  * （C11 5.1.2.4p25）。 */
 static int wait_for_count(const long *p, long want, int timeout_ms) {
@@ -534,7 +507,6 @@ static void test_single_task(void) {
  *   1. 下面这组 _Static_assert 是硬保证。只靠"传一个 const 指针进去"不够：
  *      把 const threadpool * 传给形参是 threadpool * 的函数，在 GCC 里只是
  *      -Wdiscarded-qualifiers 警告（默认开启），构建照旧通过 —— 本仓库没有
- *      用 -Werror。实测过：把 threadpool_queued 的形参改回 threadpool *，
  *      make test 退出码仍是 0，只有一行警告。_Generic 比对的是函数指针的
  *      完整类型，签名一变就直接是 error。
  *
@@ -883,7 +855,6 @@ static void test_stress(void) {
 	/*
 	 * 第二轮每个任务必须独占一个 slot。若 100 个任务共用同一个 slot，
 	 * 它们会并发写同一块内存 —— 那是测试自己的数据竞争，
-	 * TSan 会如实报告，但报告指向的不是被模块的缺陷。
 	 */
 	static slot scratch[EXTRA];
 	double      t0;
@@ -1086,7 +1057,6 @@ static void test_bounded_submit_wait_blocks(void) {
 	}
 	expect_int("背压计数 +1", (long long)threadpool_backpressure(p), 1);
 
-	/* 再等 40 ms：确认它在拿到空位之前不会自己返回，同时让 wait_ms 有量可读 */
 	sleep_ms(40);
 	expect_status("未被放行前提交方仍在等待", b.status, TPOOL_ERR_PARAM);
 
@@ -2047,7 +2017,6 @@ static void test_wait_until_past_deadline(void) {
 	long            hold_done = 0;
 
 	/*
-	 * 截止时刻取 10 s 之前：条件显然不成立，必须立刻返回 TIMEOUT。
 	 * 若实现漏掉了"先判条件"而直接进 timedwait，这里也能通过；它检验的是
 	 * 另一个方向——非法/过期的绝对时刻不会被当成"还要等很久"。
 	 */
@@ -2224,7 +2193,6 @@ static void test_destroy_with_concurrent_waiter(void) {
 
 	/*
 	 * 池已经被 destroy 释放，之后不能再查询它（threadpool_wait_timeouts(p)
-	 * 就是一次 use-after-free）。这之前的证据只有两样：返回码，以及 ASan
 	 * 是否报告——本用例在 make sanitize 下运行才有内存层面的分量。
 	 */
 	expect_status("屏障方返回 TPOOL_OK", w.status, TPOOL_OK);

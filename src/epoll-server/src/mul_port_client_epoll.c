@@ -1,32 +1,3 @@
-/*
- * mul_port_client_epoll.c —— 多端口、多连接的压测客户端（入库态）
- *
- * 来源：D:\9. 百万并发的服务器\mul_port_client_epoll.c（2019 年课程示例）
- *
- * 与服务端配套：按 ip/port 连上去，端口号在 port..port+99 之间轮转，每个连接
- * 建好之后立刻发一行 "Hello Server: client --> N\n"，然后把 fd 注册进自己的
- * epoll 集合，每 1000 个连接 poll 一次事件。目标连接数是 340000。
- *
- * 本轮只做编译层改动，**逻辑与原始示例一致，缺陷一条没修**，清单见 README
- * 「已知局限」。这个文件里的缺陷比服务端严重：EPOLLOUT/EPOLLIN 两个分支都用
- * 循环里那个"最后新建的" sockfd 而不是 events[i].data.fd，所以读写都落不到
- * 真正就绪的连接上；详见 README 第 1、2 条。
- *
- * 编译层改动逐条：
- *
- * 1. 补 <unistd.h>（close、usleep 原本无声明；-std=c11 下隐式函数声明是 C11
- *    6.5.2.2p6 的错误）与 <sys/time.h>（gettimeofday 原本无声明，同一个理由）。
- *
- * 2. 三处显式转换：htons((uint16_t)(port + index))、(socklen_t)sizeof(...)
- *   （connect 与 setsockopt 各一处）、(int)TIME_SUB_MS(...)（long → int）、
- *   以及 usleep((useconds_t)(1 * 1000))（int → useconds_t，-Wsign-conversion）。
- *
- * 3. 本文件需要 -D_DEFAULT_SOURCE 才能看到 usleep 的声明：它在 glibc 的
- *    <unistd.h> 里藏在 __USE_MISC 之后（BSD/XSI 遗留接口），而 -std=c11 定义
- *    __STRICT_ANSI__ 会把 __USE_MISC 关掉。这一点与服务端不同——服务端实测
- *    三种 feature macro 组合都是零警告，所以 Makefile 给两个目标不同的宏。
- */
-
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>

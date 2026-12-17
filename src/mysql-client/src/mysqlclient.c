@@ -8,7 +8,6 @@
  *
  * 错误信息的存放位置有讲究：
  *   - 已经拿到句柄之后，错误写进 conn->errbuf；
- *   - 建连之前还没有句柄，写进模块级的 thread-local 缓冲，
  *     用 mc_error(NULL) 取。
  * 不把错误文本挂在语句句柄上，是因为 mysql_stmt_error 返回的指针
  * 在 mysql_stmt_close 之后失效——本模块的每个错误路径都以 close 收尾，
@@ -114,7 +113,6 @@ static void set_stmt_error(mc_conn *conn, const char *stage, MYSQL_STMT *stmt) {
 	            mysql_stmt_errno(stmt), mysql_stmt_sqlstate(stmt));
 }
 
-/* 语句级错误：文本必须在 close 之前取走 */
 static mc_status stmt_error(mc_conn *conn, MYSQL_STMT *stmt,
                             const char *stage, mc_status code) {
 	set_stmt_error(conn, stage, stmt);
@@ -180,7 +178,6 @@ mc_status mc_open(const mc_options *opt, mc_conn **out) {
 	}
 
 	/*
-	 * 字符集必须在建连之前设定：它决定握手时使用的 collation。
 	 * 8.0 的服务端默认是 utf8mb4_0900_ai_ci，但客户端库的默认值取决于
 	 * 编译选项，两边不一致时，非 ASCII 文本会在传输层被按 latin1 解释
 	 * 而出现乱码——这种错误在 BLOB 上看不出来（BLOB 不走字符集转换），
@@ -550,7 +547,7 @@ typedef struct {
 	bool          trunc;  /* 本轮该列是否被截断，由库写入 */
 } stream_col;
 
-/* 首行之前的初始宽度。选 256 是因为它覆盖了绝大多数整数、
+/*
  * 时间戳与短字符串，常见场景下第一行就不必再调 fetch_column。
  * 不选更大的值是因为它按列数成倍占用：宽表 100 列时 4 MiB 就是浪费。 */
 #define MC_STREAM_INIT 256
@@ -673,7 +670,6 @@ static mc_status column_names_copy(mc_conn *conn, MYSQL_STMT *stmt, size_t cols,
  *
  * 分工：调用方负责 prepare、execute 与关闭；这里只做 bind_result、
  * 交付列名、循环 fetch。结果集不在这里释放——它属于调用方，
- * 由它在下一次 execute 或 close 之前释放。
  *
  * cols 由调用方先判掉 0（本函数再判一次作为守卫，返回 MC_ERR_RESULT）。
  */
@@ -746,14 +742,12 @@ static mc_status stream_deliver(mc_conn *conn, MYSQL_STMT *stmt,
 	 * 而服务器发回第一行的时机由 execute 触发。 */
 
 	/*
-	 * 列名必须在第一行之前交付：驱动层打印表头要用它，而表头一旦晚于
 	 * 第一行出现，输出就不再是"表头 + 数据"。放在 execute 之后而不是
 	 * prepare 之后，是为了让"表不存在 / 权限不足"这类错误先于任何回调
 	 * 发生——调用方看到一个回调都没被调用的失败，就不会误以为表头已经
 	 * 打出去了。
 	 *
 	 * on_cols 为 NULL 时连这段拷贝都不做，因此 mc_query_each 的开销
-	 * 与加入本功能之前完全相同。
 	 */
 	if (on_cols != NULL) {
 		st = column_names_copy(conn, stmt, cols, &names, &name_arena);
@@ -833,7 +827,7 @@ static mc_status stream_deliver(mc_conn *conn, MYSQL_STMT *stmt,
 
 		/* 交给回调的视图。NULL 与空串是两件事：空串的 buf 非 NULL
 		 * （buf[0] == '\0'），SQL NULL 的 cell 才是 NULL。
-		 * 每一列的 buf 在进入循环之前都已分配，因此这里不需要判空。 */
+		  */
 		for (j = 0; j < cols; j++) {
 			if (col[j].null) {
 				cell[j]   = NULL;
@@ -902,7 +896,6 @@ mc_status mc_query_each_ex(mc_conn *conn, const char *sql,
 	 * 为 0 说明这条语句不产生结果集，与 mc_query 里的判据一致：
 	 * 把它报成错误，比让调用方对着一个空回调序列以为"没有数据"要好。
 	 *
-	 * 这条判据在 execute 之前，因此不动网络也就没有结果集要丢弃；
 	 * 语句对象那条路径（mc_stmt_each）判的是 prepare 时记下的列数。
 	 */
 	cols = (size_t)mysql_stmt_field_count(stmt);
@@ -972,7 +965,6 @@ typedef struct {
 } param_slot;
 
 /*
- * 参数数组的本地校验。全部与服务器无关，因此在 prepare 之前做：
  * 为一个本地写错的值付一次网络往返没有意义，而且 prepare 失败
  * 报的是 SQL 的问题，会把使用者引向错误的方向。
  *
@@ -1044,7 +1036,7 @@ static mc_status bind_params(mc_conn *conn, const mc_param *params, size_t n,
 
 	if (n == 0) return MC_OK;
 
-	/* n 来自调用方，乘 sizeof 之前先挡住回绕（C11 6.5p5：有符号溢出
+	/*
 	 * 是未定义行为，无符号回绕虽良定义但分配出来的数组会比要用的短）。 */
 	if (n > SIZE_MAX / sizeof *slots || n > SIZE_MAX / sizeof *bind) {
 		set_error(conn, "bind_param", "too many parameters");
@@ -1086,7 +1078,6 @@ static mc_status bind_params(mc_conn *conn, const mc_param *params, size_t n,
 			/*
 			 * is_unsigned 必须留成 NULL，不能指向一个值为 false 的 bool。
 			 *
-			 * 这一点与 libmysqlclient 的文档不符，是实测出来的：
 			 * 参数绑定这条路径只判断指针是否为空（"给了 is_unsigned
 			 * 就按无符号发"），不看它指向的真假。于是 &false 会把
 			 * -42 发成 18446744073709551614，服务端报
@@ -1123,7 +1114,6 @@ static mc_status bind_params(mc_conn *conn, const mc_param *params, size_t n,
 			size_t      len  = p->v.bytes.len;
 
 			/*
-			 * 长字段：绑一个"声明为长字段"的空参数，内容在 execute 之前
 			 * 由 send_long_data 分块送出。此时 length 与 is_null 必须
 			 * 留空——分块发送与绑定缓冲区是二选一的两种写法，
 			 * 同时给会让库按"绑定长度 0"发出去，长数据被丢掉。
@@ -1174,7 +1164,6 @@ static mc_status bind_params(mc_conn *conn, const mc_param *params, size_t n,
 		 * 这一行漏掉时的症状极难判断：calloc 出来的 bind[] 全零，
 		 * 而 buffer_type == 0 就是 MYSQL_TYPE_DECIMAL，于是服务器
 		 * 收到"每个参数都是数字 0"——语句执行成功、受影响行数正确，
-		 * 只有值不对。本函数第一版就漏了这一行，是实测才发现的。
 		 */
 		bind[i] = s->bind;
 	}
@@ -1240,7 +1229,6 @@ mc_status mc_exec_params(mc_conn *conn, const char *sql,
 	}
 
 	/*
-	 * 长字段分块送。必须在 execute 之前、bind 之后：
 	 * send_long_data 的语义是"追加到第 i 个参数的缓冲区"，
 	 * 没有绑定过的参数没有缓冲区可追加。
 	 */
@@ -1323,7 +1311,6 @@ out:
  * 与 mc_exec_params 的关系：后者是"prepare、执行一次、关闭"，本节把三步
  * 拆开。参数绑定那一半直接复用 check_params / bind_params，
  * 因此"is_unsigned 只能留 NULL""buffer_type 为 0 就是 DECIMAL"
- * 这些实测出来的坑只有一份解释，不会在两条路径上各说一套。
  * ------------------------------------------------------------------ */
 
 struct mc_stmt {
@@ -1424,7 +1411,7 @@ mc_status mc_stmt_execute(mc_stmt *st, const mc_param *params, size_t n,
 
 	conn = st->conn;
 
-	/* 本地校验放在丢弃结果集之前：参数写错时不该顺手把上一次的结果集
+	/*
 	 * 也丢掉，那会让"改一个参数重试"变成一次静默的数据损失。 */
 	s = check_params(conn, params, n);
 	if (s != MC_OK) return s;
@@ -1450,7 +1437,6 @@ mc_status mc_stmt_execute(mc_stmt *st, const mc_param *params, size_t n,
 	}
 
 	/*
-	 * 长字段分块送。顺序与 mc_exec_params 相同：bind 之后、execute 之前。
 	 * 参数缓冲区只在本次调用期间被读，因此 execute 返回后就能释放——
 	 * 语句对象不持有它们，这是"可复用"与"不用管生命周期"能同时成立的
 	 * 前提（见头文件）。

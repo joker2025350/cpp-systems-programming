@@ -1,65 +1,3 @@
-/*
- * threadpool.h —— 线程池模块的公开接口
- *
- * 模块职责：维护固定数量的工作线程（worker）与一条待执行任务队列，
- * 调用方提交任务函数，由工作线程取出并执行，执行完自动回收任务节点。
- *
- * 术语（先定义，后文直接用这些词）：
- *
- *   工作线程（worker）      由线程池自己 pthread_create 出来、长期存活的线程。
- *   任务（task）            一次函数调用请求：函数指针 + 一个 void * 参数。
- *   任务队列（task queue）  待执行任务构成的 FIFO 链表，由互斥锁保护的临界区维护。
- *   生产者（producer）      调用 threadpool_submit 的线程，通常是主线程。
- *   空闲线程（idle worker） 已从队列取不到任务、阻塞在条件变量上的工作线程。
- *   屏障（barrier）         threadpool_wait / threadpool_wait_until：阻塞到
- *                          "队列空且无任务正在执行"为止。后者给这个等待加了上界。
- *   优雅停机（graceful）    置位"不再接收新任务"后，把已提交任务全部执行完再退出线程，
- *                          与"立即丢弃队列并退出"相对。
- *   有界队列（bounded queue）队列里"待执行任务数"有一个上限 max_queued。
- *                          上限只算尚未被取走的任务，不含正在执行的，因此在途任务
- *                          总数至多为 max_queued + nthreads。
- *   背压（backpressure）    生产速度高于消费速度时，让生产端承担等待，而不是让
- *                          队列与内存无限增长。本模块给出三种施加方式：立即失败
- *                          （threadpool_submit 返回 TPOOL_ERR_FULL）、阻塞等待
- *                          （threadpool_submit_wait）与有上界的等待
- *                          （threadpool_submit_wait_until）。
- *   截止时间（deadline）    一个**绝对时刻**，不是"还要等多久"的相对时长。
- *                          对应的相对概念是超时（timeout），例如"最多等 30 ms"。
- *                          接口用绝对时刻，是因为相对时长在每次被唤醒后都会被
- *                          重新计时，等待总长会随唤醒次数漂移；绝对时刻不会。
- *   单调时钟（monotonic clock）CLOCK_MONOTONIC：从某个不指定的起点（Linux 上是
- *                          开机）单调递增的时钟，不受系统时间调整影响。
- *                          本模块的截止时间一律按它解释。相对的 CLOCK_REALTIME
- *                          会被 NTP 步进或手工改时间，把 30 ms 的等待变成任意长。
- *
- * 为什么用不透明句柄（opaque handle）而不是像 04/05 那样公开结构体：
- * 内部要放 pthread_mutex_t 与三个 pthread_cond_t（1.4.0 起收在一个单独分配的
- * tp_sync 里，但类型仍在公开接口之外）。公开它们意味着头文件必须
- * include <pthread.h>，把 pthread 的类型、宏和平台相关的结构体布局泄漏给每个
- * 调用方；而 pthread 同步原语的内部表示在标准里没有定义，是 ABI 细节。
- * 用不透明句柄，头文件只依赖 <stddef.h>，内部结构可以自由改动。
- * 代价是对象只能在堆上分配，且必须由 threadpool_create 初始化。
- *
- * 所有权约定（本模块最重要的一条）：
- *
- *   - 任务节点（内部 struct task）归线程池所有。submit 时由池分配，
- *     任务函数返回后由池释放。调用方不分配、不释放、也拿不到它。
- *   - 任务参数 arg 归调用方所有。池只把它原样转交给任务函数，
- *     既不解引用，也不释放，也不在 destroy 时回收未执行任务的 arg。
- *     —— 这一点与旧实现不同：旧实现要求任务函数自己 free 掉 task 节点和
- *     user_data，等于把内部数据结构的生命周期交给外部代码管理。
- *
- * 线程模型：
- *   - threadpool_submit / threadpool_wait 可以从任意线程调用，包括工作线程
- *     内部（任务函数里再次提交任务）。
- *   - threadpool_wait / threadpool_wait_until 不能由工作线程调用：它在等"正在
- *     执行的任务数归零"，而调用它自己就算一个正在执行的任务，必然永久阻塞。
- *     本实现对这种调用返回 TPOOL_ERR_BLOCKING，不进入等待（带截止时间的那个
- *     也一样：等到截止时间才报错，等于把"必然死锁"换成"必然白等"）。
- *   - threadpool_destroy 必须由提交方线程调用，且调用时不能有工作线程仍在
- *     调用本模块的函数（否则就是在摧毁对方正在等待的同步原语，属未定义行为）。
- */
-
 #ifndef THREADPOOL_H
 #define THREADPOOL_H
 
@@ -145,7 +83,6 @@ tpool_status threadpool_create_bounded(int nthreads, size_t max_queued, threadpo
  * 优雅停机：拒绝新任务 → 等已提交任务全部执行完 → 唤醒并 join 工作线程 →
  * 销毁同步原语 → 释放池对象。传入 NULL 时直接返回。
  *
- * 队列里剩下的任务会被执行，而不是丢弃。旧实现在这里直接 free 掉未执行的
  * 任务节点，调用方既拿不到返回值也不知道丢了哪些任务 —— 这种"静默丢工作"
  * 在库的接口里是不可接受的默认行为。需要丢弃语义时，调用方自己控制提交时机。
  *
@@ -201,7 +138,6 @@ tpool_status threadpool_submit_wait(threadpool *p, tpool_task_fn fn, void *arg);
  *
  * 构造这个时刻请用 threadpool_deadline_after，不要自己调 clock_gettime：
  * 截止时间与条件变量的时钟必须一致，写错时钟的表现是"每次调用都立刻超时"，
- * 没有任何编译期或运行期提示（见 README 设计要点 9.2）。
  *
  * 返回值：
  *   TPOOL_OK            已被接受，保证执行一次
@@ -235,7 +171,6 @@ tpool_status threadpool_deadline_after(struct timespec *out, long timeout_ms);
 
 /*
  * 屏障：阻塞到"任务队列为空且没有任务正在执行"。
- * 返回时，所有在此调用之前成功提交的任务都已经执行完毕。
  *
  * 由工作线程调用会永久阻塞（见文件头的线程模型），因此本实现检测到这种情况
  * 直接返回 TPOOL_ERR_BLOCKING。

@@ -1,7 +1,6 @@
 #!/bin/sh
 # check_fdlimit.sh —— fd 配额：RLIMIT_NOFILE 不够时优雅退化
 #
-# 第九轮之前，-j 在"文件很多"这个场景下会输在资源上而不是算错：规划阶段
 # 给每个可切文件留一个 fd，全部活到任务结束，于是同时打开的文件数 =
 # 可切文件数。文件数超过 RLIMIT_NOFILE 时，超出的那些 open 拿到 EMFILE，
 # 驱动报 `cannot open file: Too many open files` 并以非零码退出。

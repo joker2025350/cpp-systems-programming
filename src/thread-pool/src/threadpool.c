@@ -1,28 +1,3 @@
-/*
- * threadpool.c —— 线程池模块的实现
- *
- * 结构：一条 FIFO 单链表任务队列 + 固定数组的工作线程 ID + 一个互斥锁 + 三个条件变量。
- *
- * 为什么用三个条件变量而不是一个：
- *   工作线程在"队列空"时等待，threadpool_wait 在"队列非空或仍有任务在执行"时等待，
- *   两者等待的条件正好相反。共用一个条件变量时，每次状态变化只能 broadcast，
- *   否则可能唤醒错的那一类等待者、而该唤醒的却没醒（丢失唤醒）。
- *   broadcast 会把所有等待者全部唤醒再让它们各自重新检查条件，正确但代价是
- *   "惊群"（thundering herd）：任务提交一次，N 个空闲线程全被唤醒抢一个任务。
- *   分开之后，submit 只 signal 工作线程，任务完成只 broadcast 等待空闲者，
- *   两类等待者互不打扰，submit 侧也只需要一次 signal。
- *
- * 第三个条件变量 space 是有界队列引入的：等待者是"队列满了、想提交的生产者"，
- * 唤醒它的是"取走任务、腾出一个位置的工作线程"。这是与 work / idle 都不同的
- * 条件方向（work 等"有任务"，space 等"有空位"），合并会重新引入惊群：
- * 每次出队都要 broadcast 给所有工作线程。
- *
- * 为什么队列用 FIFO（尾插头取）而不是旧实现的头插头取：
- *   头插头取就是 LIFO，最后提交的任务最先执行。在"提交速度持续高于消费速度"
- *   的负载下，先提交的任务会被后提交的不断压到队尾，可能长时间得不到执行。
- *   这里的代价只是一次 tail 指针维护。
- */
-
 #include "threadpool.h"
 
 #include <errno.h>
@@ -59,7 +34,6 @@ typedef struct task {
  *   它指向的 tp_sync 仍然可写。于是 const threadpool * 上加锁不需要任何转型，
  *   const 的承诺与实现一致。
  *
- *   代价是每个池多一次分配、每次加锁多一次指针解引用（实测见 README 性能一节）。
  *
  * 为什么把三个条件变量也放进来：它们与互斥锁是同一个生命周期对象——一起
  * 初始化、一起销毁、都在同一个临界区规则下使用。拆成两级分配只会多出
@@ -131,7 +105,6 @@ struct threadpool {
  * Linux/glibc 里它是 unsigned long，用 == 恰好能编过；换一个实现就可能
  * 编译不过或者比错。
  *
- * 调用方必须持有 lock（或在池创建完成、线程尚未退出之前调用）。
  */
 static int is_worker(const threadpool *p, pthread_t self) {
 	for (int i = 0; i < p->started; i++) {
@@ -221,7 +194,6 @@ static void *worker_main(void *arg) {
  * 必须显式设时钟。pthread_cond_timedwait 按"条件变量自身的时钟"解释截止时间，
  * 而这个时钟默认是 CLOCK_REALTIME（POSIX 的 pthread_condattr_getclock 默认值）。
  * 若条件变量停在 REALTIME 而调用方按 CLOCK_MONOTONIC 给绝对时刻，两边量的不是
- * 同一条时间轴：monotonic 的值是"开机以来的时长"（例如 97000 秒，约 1970-01-02），
  * 当成 REALTIME 时间点看永远在过去，于是每次 timedwait 都立即返回 ETIMEDOUT。
  * 表现是 submit_wait_until / wait_until 从不等待、每次都超时，且没有任何错误提示。
  *
@@ -259,7 +231,6 @@ static tpool_status init_cond_monotonic(pthread_cond_t *cv) {
  *
  * 回滚顺序与初始化顺序相反，这是这类函数唯一不依赖记忆的写法：
  * 每加一步初始化就在紧邻的位置加一步对称的销毁，漏掉哪一步都能一眼看出来。
- * 旧实现把四段回滚摊在 create_impl 里，每段都要重抄前面几步的销毁代码，
  * 加第五个条件变量时就得改四处。
  */
 static tpool_status sync_create(tp_sync **out) {
@@ -379,7 +350,6 @@ static tpool_status create_impl(int nthreads, size_t max_queued, threadpool **ou
 		rc = pthread_create(&p->tids[i], NULL, worker_main, p);
 		if (rc != 0) {
 			/*
-			 * 回滚。旧实现在这里直接 return，已创建的工作线程既没被置停机
 			 * 标志也没被 join，它们继续在一个已经被调用方遗忘的池上等待任务：
 			 * 线程泄漏，且池对象释放后这些线程持有的是悬空指针。
 			 *
@@ -636,7 +606,6 @@ static tpool_status submit_wait_impl(threadpool *p, tpool_task_fn fn, void *arg,
 			if (rc == ETIMEDOUT) {
 				/*
 				 * 超时与"腾出空位"是两件独立的事，可以同时发生：工作线程可能
-				 * 恰好在截止时间之后、本线程被唤醒之前出队。此时条件已经成立，
 				 * 直接放弃会白丢一次本来能成功的提交。所以先重新检查条件，
 				 * 条件仍不成立才认超时。
 				 */
@@ -801,7 +770,6 @@ static tpool_status wait_impl(threadpool *p, const struct timespec *deadline) {
 		if (rc == ETIMEDOUT) {
 			/*
 			 * "到点了"与"最后一个任务恰好做完了"是两件独立的事，可以同时
-			 * 发生：工作线程可能在截止时间之后、本线程被唤醒之前把 running
 			 * 减到 0 并 broadcast。此时条件已经成立，报超时就是把一次成功的
 			 * 等待错记成失败。先重查条件，条件仍不成立才认超时。
 			 */

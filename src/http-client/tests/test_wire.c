@@ -1,31 +1,3 @@
-/*
- * test_wire.c —— 报文级用例（2026-12-06）
- *
- * 2026-12-05 拆库之后，库里有了三个函数，但"拼请求"与"收应答"仍然关在
- * http_send_request 里面，用例控制不了它的输入，只能连真实网络碰运气。12-06 把
- * 这两步各提成一个函数（http_build_request / http_collect_response），本文件因此
- * 第一次能对"字节"下断言。分两组：
- *
- *   一、请求字节。给 hostname 与 resource，断言写出来的每一个字节，包括格式串里
- *       那个多出来的空行（README 第 3 节）与结尾的 NUL。期望值是**手写**的字面量，
- *       不是从程序输出抄回来的——照抄的话，程序错成什么样，期望值就跟着错成什么样。
- *
- *   二、收尾行为。回环上建一对已经连上的 TCP 描述符（socket / bind / listen /
- *       connect / accept，全在本进程内，不 fork、不起线程、不出网），往对端写固定
- *       字节再关掉，断言 http_collect_response 的返回码、字节数、内容。
- *
- * 为什么要单独建一条回环 TCP 而不是用 socketpair：本条要断言的第 4 条缺陷是
- * `recv` 返回 -1 的那条路，而在这台机器上让 recv 返回 -1 的唯一确定做法是让对端
- * 发 RST——这需要 TCP 的 SO_LINGER(1, 0)，socketpair（AF_UNIX）没有这个概念，
- * close 只会给对面一个"读到 0"。回环 TCP 同时也能覆盖"对端正常关闭"（读到 0）。
- *
- * 不检查的：真实 DNS 与真实 HTTP 服务器。前者会把"对端今天解析成什么"变成断言的
- * 输入；后者需要外网，而外网可达性不是本模块的契约。
- *
- * 用法：./bin/test_wire
- * 输出：ok / FAIL 逐项，末行"检查项 N，失败 M"；退出码 0 表示全过。
- */
-
 #include "httpclient.h"
 
 #include <stdio.h>
@@ -112,7 +84,7 @@ static void test_build_request(void) {
 	check("hostname = NULL 返回 -1", http_build_request(NULL, "/", out, 64) == -1);
 	check("resource = NULL 返回 -1", http_build_request("example.com", NULL, out, 64) == -1);
 
-	/* 第 3 条的可断言形式：4096 的栈缓冲区，主机名 5000 字符。
+	/*
 	 * 原实现走 sprintf，写越界是 C11 6.5.2.1p2 的未定义行为（实际覆盖栈上
 	 * 的 sockfd / fdread / tv）；现在它是 -1。 */
 	static char big_host[5001];
@@ -120,7 +92,7 @@ static void test_build_request(void) {
 	big_host[5000] = '\0';
 
 	char big_out[4096];
-	check("5000 字符的主机名装不进 4096 时返回 -1（第 3 条）",
+	check("5000 字符的主机名装不进 4096 时返回 -1",
 	      http_build_request(big_host, "/", big_out, sizeof big_out) == -1);
 
 	/* 对照组：4000 字符装得下。没有这一项，"永远返回 -1"同样能让上面那条通过。 */
@@ -324,8 +296,7 @@ static void test_collect_rst(void) {
 	size_t len = 0;
 	int r = http_collect_response(c, &buf, &len);
 
-	/* 第 4 条：原实现在这里崩（realloc(p, 0) 返回 NULL 之后 strncat 写它）。 */
-	check("对端 RST：返回 -1（第 4 条）", r == -1);
+	check("对端 RST：返回 -1", r == -1);
 	check("对端 RST：出参置 NULL、长度为 0，调用方 free 不会踩野指针",
 	      buf == NULL && len == 0);
 

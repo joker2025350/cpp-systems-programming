@@ -1,18 +1,3 @@
-/* ============================================================================
- *  threadpool_annotated.c
- *  —— 原始 threadpool.c 的「逐行注释版」
- *
- *  阅读约定：
- *    - 注释里出现的 "→" 表示"这一行代码产生的结果"
- *    - 标了 [⚠️ BUG] 的地方是原代码确实写错/写得危险的地方
- *      本文件【不改动原代码】，只标注；修正版见 threadpool_win32.c
- *    - 标了 [★重点] 的地方是必须真正理解、否则后面全看不懂的句子
- *
- *  这份代码依赖 POSIX 线程库 pthread，只能在 Linux / macOS / WSL 上编译。
- *  Windows 上的 MSVC 没有 pthread.h，请用 threadpool_win32.c。
- * ============================================================================ */
-
-
 /* ---------------------------------------------------------------------------
  * 第 1 部分：包含头文件
  *
@@ -47,7 +32,6 @@
  * 第 2 部分：两个链表宏
  *
  * 先解释"宏"：
- *   #define 是"文字替换"。编译器在真正编译之前，会把代码里所有出现
  *   宏名字的地方，原样替换成宏定义的内容。
  *   它不是函数调用，没有函数调用的开销，也没有类型检查。
  * ------------------------------------------------------------------------- */
@@ -171,7 +155,6 @@ struct nTask {
 	 *  对比一下就很清楚：
 	 *    void *user_data;  ← 数据是"什么东西"，用 void* 存
 	 *    void (*task_func)  ← 行为是"怎么做"，用函数指针存
-	 *  两者合起来，就是一个完整的"待办事项"。
 	 */
 
 	void *user_data;
@@ -360,7 +343,7 @@ static void *nThreadPoolCallback(void *arg) {
 		 */
 
 			if (worker->terminate) break;
-			/*  睡觉之前先看一眼：是不是该下班了？
+			/*
 			 *  如果已经被通知"解散"，就没必要再睡，直接跳出内层 while。
 			 *  这次 break 只跳出【内层】这个 while，不是外层死循环。
 			 *  所以下面紧接着还要再判一次 terminate，才能跳出外层。
@@ -435,7 +418,6 @@ static void *nThreadPoolCallback(void *arg) {
 
 		pthread_mutex_unlock(&worker->manager->mutex);
 		/*  摘完了，赶紧放锁。
-		 *  [★重点] 注意释放锁的位置——它在【执行任务之前】。
 		 *  为什么不干脆干完活再放锁？因为那样就退化成"单线程"了：
 		 *  20 个工人排成一队，一次只有一个能干活，多线程毫无意义，
 		 *  而且还容易死锁。
@@ -520,7 +502,6 @@ int nThreadPoolCreate(ThreadPool *pool, int numWorkers) {
 	 *  清零之后两条链表自动就是"空链表"（头指针为 NULL），
 	 *  这是 C 里"初始化结构体"最常用的手法。
 	 *
-	 *  ⚠️ 副作用：如果调用方已经把 pool 用起来过，这一行会把之前的
 	 *     tasks/workers 指针全部抹掉，造成内存泄漏。所以它只能用在"首次创建"。
 	 */
 
@@ -636,7 +617,6 @@ int nThreadPoolCreate(ThreadPool *pool, int numWorkers) {
 		 *  【关键性质】pthread_create 是"异步"的——它立刻返回，
 		 *  新线程什么时候开始跑、跑到哪儿了，你完全不知道。
 		 *  上一行还在给 worker 赋值，下一行新线程可能已经在读它了。
-		 *  所以这里必须保证：worker 的所有字段在 pthread_create 之前就填好。
 		 *  本代码顺序是对的（先 memset、先赋 manager，再 create）。
 		 */
 
@@ -673,7 +653,6 @@ int nThreadPoolCreate(ThreadPool *pool, int numWorkers) {
 		 *     理论上存在一个极小的时间窗：新线程已经开始跑，但名册还没记上它。
 		 *     对本代码无害（工人不会去遍历名册），但如果将来在回调里
 		 *     依赖"能在名册里找到自己"，就会踩坑。
-		 *     稳妥做法是把 LIST_INSERT 挪到 pthread_create 之前。
 		 */
 	}
 
@@ -711,7 +690,6 @@ int nThreadPoolDestory(ThreadPool *pool, int nWorker) {
 		 *
 		 *  它只是"取出 terminate 的值，然后丢掉"，等价于一句废话。
 		 *
-		 *  【实测结论，比想象的更糟】
 		 *    本机用 MSVC 2019 分别以 /W3 和 /W4 编译这一行，
 		 *    结果【一个警告都没有】，编译器完全不作声。
 		 *    （GCC 需要显式加 -Wall 才可能提示 "statement has no effect"， 
@@ -776,14 +754,12 @@ int nThreadPoolDestory(ThreadPool *pool, int nWorker) {
 	pool->tasks = NULL;
 	/*  把两个链表头置空，让这个 pool 结构看起来像"空的"。
 	 *
-	 *  ⚠️⚠️ [严重设计缺陷] 这两行只是【抹掉指针】，并没有：
 	 *     1) pthread_join 等待线程真正结束
 	 *     2) free 掉 workers 链表里剩下的节点
 	 *     3) free 掉 tasks 链表里还没执行的任务
 	 *
 	 *  于是：
 	 *    - 工人在回调结尾自己 free(worker)，但主线程手里的链表结点
-	 *      在被置 NULL 之前还指向这些内存，属于"野指针"现场。
 	 *    - 还没执行完的任务全部泄漏。如果任务里也 malloc 了东西，
 	 *      那些也一起泄漏。
 	 *    - 最要命的是"线程还活着，主线程以为已经清干净了"，
@@ -815,7 +791,6 @@ int nThreadPoolDestory(ThreadPool *pool, int nWorker) {
 int nThreadPoolPushTask(ThreadPool *pool, struct nTask *task) {
 
 	pthread_mutex_lock(&pool->mutex);
-	/*  拿锁。因为要改共享数据 tasks 链表，改之前必须锁门。 */
 
 	LIST_INSERT(task, pool->tasks);
 	/*  把任务插到链表头部。宏展开后 pool->tasks 指向这个新任务。
@@ -884,7 +859,6 @@ void task_entry(struct nTask *task) { //type
 
 	//struct nTask *task = (struct nTask*)task;
 	/*  被注释掉的一行。本来是把 void* 参数转成 nTask*，
-	 *  但后来参数类型直接改成了 nTask*，这行就不需要了。
 	 *  如果哪天真要把它改回 void* 参数，取消注释会发现这行写错了——
 	 *  它把一个变量赋值给它自己，应该用另一个参数名，比如
 	 *      struct nTask *t = (struct nTask*)arg;

@@ -1,44 +1,3 @@
-/*
- * test_alloc.c —— 分配容量与用途是否一致（2026-12-09）
- *
- * 第 5 条是"初始分配 4 字节、用途 1 字节"：`malloc(sizeof(int))` 配
- * `memset(result, 0, sizeof(int))`。在 x86-64 上 `sizeof(int) == 4 >= 1`，所以
- * 它不崩——"够用"是巧合，不是不变量。这类缺陷的观测面只有一处：**向分配器要了
- * 多少字节**。字符串内容是看不见这件事的（空串就是一个 NUL），返回值也看不见。
- *
- * 观测手段是链接期符号替换（GNU ld 的 `--wrap`）：链接时把所有对符号 S 的
- * **未定义引用**改指 `__wrap_S`，同时把 `__real_S` 解析成原来的 S。于被链接的
- * 目标文件（即 libhttpclient.a 里的 httpclient.o）对 malloc / calloc / realloc
- * 的引用绕到本文件的 `__wrap_*`，由它们记下请求字节数再转给 `__real_*`。
- * 三点限制必须知道：
- *
- *   - 只拦**本次链接里的目标文件**。libc 内部自己调的分配（例如 stdio 的缓冲区）
- *     不经过这里，所以日志里不会混进无关记录，也不能拿它统计整个进程的分配。
- *   - 本文件的 `check()` 用 printf 打印，printf 的缓冲区是 libc 自己分配的，
- *     同样不进日志。
- *   - `--wrap` 是 GNU ld 的功能，不是 C 语言或 POSIX 的东西。这个仓库只在
- *     Linux / gcc 上构建，代价可以接受；换到不支持它的链接器上这份二进制编不过，
- *     而不是悄悄测了个空。
- *
- * **为什么连 calloc 一起拦。** 只拦 malloc 会漏：`malloc(n)` 紧跟
- * `memset(p, 0, n)` 这个组合在 -O2 下被 GCC 折成一次 `calloc(1, n)`
- * （`-foptimize-strlen` 带的变换，实测见 README 第 7 节 12-09 那一节）。修的正是
- * 这一对语句，于是"修复前"在 -O2 构建里连一次 malloc 都看不到。只拦 malloc 的
- * 用例因此会把"优化器换了调用"读成"没有分配"。
- *
- * 断言的是两件事：
- *
- *   一、**初始分配就是 1 字节**（空字符串含 NUL 的容量），且只发生一次。这一项是
- *       第 5 条的靶子：修复前这里请求的是 4，用例 FAIL。
- *   二、**追加时请求的容量等于"已收字节数 + 1"**：realloc 的请求序列严格递增，
- *       最大的一笔恰好是最终长度 + 1——没有预留空洞，也没有哪一轮少算 1 字节。
- *       这一项修第 5 条之前之后都成立，它钉的是"容量账面"，防止以后改成 2 倍增长
- *       时把某处的 +1 丢掉（那时这一项会 FAIL，而内容比对可能仍然通过）。
- *
- * 用法：./bin/test_alloc
- * 输出：ok / FAIL 逐项，末行"检查项 N，失败 M"；退出码 0 表示全过。
- */
-
 #include "httpclient.h"
 
 #include <stdio.h>
@@ -64,7 +23,6 @@ static int init_n;
 static size_t realloc_req[MAX_EVENTS];
 static int realloc_n;
 
-/* 先给原型：-Wmissing-prototypes 要求定义之前有声明。 */
 void *__wrap_malloc(size_t n);
 void *__wrap_calloc(size_t count, size_t size);
 void *__wrap_realloc(void *p, size_t n);
@@ -215,7 +173,7 @@ static void test_empty(void) {
 	check("空应答：返回 0", r == 0);
 	check("空应答：缓冲区是空串、长度 0",
 	      buf != NULL && len == 0 && buf[0] == '\0');
-	check("空应答：初始分配恰好一次，请求 1 字节（第 5 条的靶子）",
+	check("空应答：初始分配恰好一次，请求 1 字节",
 	      init_n == 1 && init_req[0] == 1);
 	check("空应答：没有 realloc（初始容量就够用）", realloc_n == 0);
 
@@ -264,7 +222,6 @@ static void test_grow(void) {
 	check("12288 字节：realloc 至少三次（单轮就收完的话这一项是盲的）",
 	      realloc_n >= 3);
 
-	/* 严格递增：每一轮都往已收字节之后追加，请求量必须比上一轮大。 */
 	int rising = 1;
 	for (int i = 1; i < realloc_n; i++) {
 		if (realloc_req[i] <= realloc_req[i - 1]) rising = 0;
