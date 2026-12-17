@@ -189,7 +189,7 @@ int main(int argc, char *argv[]) {
 	(void)printf("dns-client 应答解析离线用例（输入是 testdata/ 的固定字节）\n\n");
 
 	/* 正常应答：压缩指针形式的 NAME */
-	check_case("a-simple.bin", 48, 1, "www.0voice.com", "93.184.216.34", 300);
+	check_case("a-simple.bin", 48, 1, "www.domain.com", "93.184.216.34", 300);
 
 	/* CNAME 链 + A：第二条记录的 NAME 用指针指向第一条 RDATA 里的域名，
 	 * 这是 RFC 1035 §4.1.4 允许的"指向先前出现过的名字"。
@@ -199,24 +199,24 @@ int main(int argc, char *argv[]) {
 
 	/* NAME 完整写出（16 字节）而不是 2 字节指针：游标必须按实际消耗推进，
 	  */
-	check_case("uncompressed-name.bin", 62, 1, "www.0voice.com", "192.0.2.1", 10);
+	check_case("uncompressed-name.bin", 62, 1, "www.domain.com", "192.0.2.1", 10);
 
 	/* TTL = 604800（7 天）超过 16 位：只读低 2 字节会得到 14976，
 	 * 只读高 2 字节会得到 0——两个错值都与 604800 不同，这条因此能区分
 	 * "读了 4 字节" 与两种常见的半读法。地址用 TEST-NET-2（RFC 5737），
 	 * 免得任何真实主机无关却被当成真地址。 */
-	check_case("large-ttl.bin", 48, 1, "www.0voice.com", "198.51.100.7", 604800);
+	check_case("large-ttl.bin", 48, 1, "www.domain.com", "198.51.100.7", 604800);
 
 	/* TTL 最高位为 1：RFC 2181 §8 规定 TTL 只有低 31 位有效（上限 2^31 - 1），
 	 * 收到的值最高位为 1 时整个当作 0。0x80000000 = 2147483648 正好是"比合法
 	 * 上限大 1"的第一个值：不按 §8 处理会原样得到 2147483648 秒（约 68 年），
 	 * 与 0 差得很远，所以这条能直接读出实现有没有做这件事。 */
-	check_case("ttl-msb-set.bin", 48, 1, "www.0voice.com", "198.51.100.8", 0);
+	check_case("ttl-msb-set.bin", 48, 1, "www.domain.com", "198.51.100.8", 0);
 
 	/* 对照组：0x7FFFFFFF 是 §8 允许的最大值（2^31 - 1），必须原样保留。
 	 * 少了这一条，"把每个 TTL 都清成 0"也能让上一条通过——那样会把所有正常的
 	 * 缓存时长一起抹掉。两条一起才说明被清掉的是"最高位为 1"这一种。 */
-	check_case("ttl-msb-clear.bin", 48, 1, "www.0voice.com", "198.51.100.9",
+	check_case("ttl-msb-clear.bin", 48, 1, "www.domain.com", "198.51.100.9",
 	           2147483647);
 
 	/* ANCOUNT=0（RCODE=3，NXDOMAIN）：0 条记录不是错误，*domains 为 NULL */

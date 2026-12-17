@@ -145,15 +145,15 @@ static void test_header_id(void) {
  * QNAME 编码
  * ---------------------------------------------------------------- */
 
-/* www.0voice.com 的线上编码，16 字节：
+/* www.domain.com 的线上编码，16 字节：
  *   03 77 77 77   label "www"
- *   06 30 76 6f 69 63 65   label "0voice"
+ *   06 64 6f 6d 61 69 6e   label "domain"
  *   03 63 6f 6d   label "com"
  *   00            根标签
- * 长度 16 = strlen("www.0voice.com") + 2。 */
+ * 长度 16 = strlen("www.domain.com") + 2。 */
 static const unsigned char k_qname_www[] = {
 	0x03, 'w', 'w', 'w',
-	0x06, '0', 'v', 'o', 'i', 'c', 'e',
+	0x06, 'd', 'o', 'm', 'a', 'i', 'n',
 	0x03, 'c', 'o', 'm',
 	0x00
 };
@@ -176,7 +176,7 @@ static void test_question(void) {
 
 	(void)memset(&q, 0, sizeof(q));
 	expect_int("dns_create_question 返回 0",
-	           dns_create_question(&q, "www.0voice.com"), 0);
+	           dns_create_question(&q, "www.domain.com"), 0);
 	expect_int("QNAME 长度为 strlen+2 = 16", q.length, 16);
 	expect_int("QTYPE 为 1（A）", (int)ntohs(q.qtype), 1);
 	expect_int("QCLASS 为 1（IN）", (int)ntohs(q.qclass), 1);
@@ -186,7 +186,7 @@ static void test_question(void) {
 		fail("QNAME 已分配", "name 为 NULL");
 		return;
 	}
-	expect_bytes("QNAME 逐字节为 03 www 06 0voice 03 com 00", q.name, k_qname_www, 16);
+	expect_bytes("QNAME 逐字节为 03 www 06 domain 03 com 00", q.name, k_qname_www, 16);
 	free(q.name);
 
 	(void)memset(&q, 0, sizeof(q));
@@ -224,7 +224,7 @@ static void test_request(void) {
 
 	(void)memset(req, 0xA5, sizeof(req));	/* 弄脏，验证 memset 与写入范围 */
 	(void)dns_create_header(&h);
-	(void)dns_create_question(&q, "www.0voice.com");
+	(void)dns_create_question(&q, "www.domain.com");
 
 	n = dns_build_request(&h, &q, (char *)req, (int)sizeof(req));
 	expect_int("返回值为 12 + 16 + 4 = 32", n, 32);

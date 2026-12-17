@@ -108,12 +108,12 @@ int dns_create_header(struct dns_header *header) {
 	return 0;
 }
 
-/* hostname: www.0voice.com
+/* hostname: www.domain.com
  * www
- * 0voice
+ * domain
  * com
  *
- * name: 3www60voice3com0（每个 label 前一个长度字节，末尾一个 0x00）
+ * name: 3www6domain3com0（每个 label 前一个长度字节，末尾一个 0x00）
  */
 int dns_create_question(struct dns_question *question, const char *hostname) {
 
@@ -135,7 +135,7 @@ int dns_create_question(struct dns_question *question, const char *hostname) {
 	unsigned char *qname = question->name;
 
 	char *hostname_dup = strdup(hostname); /* strdup --> malloc */
-	char *token = strtok(hostname_dup, delim); /* www.0voice.com */
+	char *token = strtok(hostname_dup, delim); /* www.domain.com */
 
 	while (token != NULL) {
 
@@ -147,7 +147,7 @@ int dns_create_question(struct dns_question *question, const char *hostname) {
 		memcpy(qname, token, len + 1);
 		qname += len;
 
-		token = strtok(NULL, delim); /* 0voice.com , com */
+		token = strtok(NULL, delim); /* domain.com , com */
 
 	}
 

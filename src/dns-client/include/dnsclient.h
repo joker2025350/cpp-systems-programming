@@ -36,7 +36,7 @@ struct dns_header {
 /* 一条待查询的问题（RFC 1035 §4.1.2：QNAME + QTYPE + QCLASS）。
  *
  * name 存的是 QNAME 的**线上编码**，不是点分字符串：每个 label 前一个长度字节，
- * 末尾一个 0x00 表示根。www.0voice.com 编码后是 16 字节
+ * 末尾一个 0x00 表示根。www.domain.com 编码后是 16 字节
  *   03 'w' 'w' 'w' 07 '0' 'v' 'o' 'i' 'c' 'e' 03 'c' 'o' 'm' 00
  * length 是这 16 字节的长度，不是 hostname 的字符数。 */
 struct dns_question {
